@@ -2,6 +2,7 @@
 # Builds QuickMarkup.app (needs Xcode or the Command Line Tools: xcode-select --install)
 #   ./build.sh            build into ./build
 #   ./build.sh --install  build, copy to ~/Applications and launch
+#   ./build.sh --zip      build and also create build/QuickMarkup.zip (for a release)
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -9,7 +10,12 @@ APP="build/QuickMarkup.app"
 rm -rf build
 mkdir -p "$APP/Contents/MacOS"
 
-swiftc -O -swift-version 5 QuickMarkup.swift -o "$APP/Contents/MacOS/QuickMarkup"
+# Universal binary (Apple Silicon + Intel)
+for ARCH in arm64 x86_64; do
+  swiftc -O -swift-version 5 -target "$ARCH-apple-macos14.0" QuickMarkup.swift -o "build/QuickMarkup-$ARCH"
+done
+lipo -create build/QuickMarkup-arm64 build/QuickMarkup-x86_64 -output "$APP/Contents/MacOS/QuickMarkup"
+rm build/QuickMarkup-arm64 build/QuickMarkup-x86_64
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -29,6 +35,11 @@ PLIST
 # permission you grant survives rebuilds.
 codesign --force --sign - --requirements '=designated => identifier "com.local.quickmarkup"' "$APP"
 echo "Built $APP"
+
+if [ "${1:-}" = "--zip" ]; then
+  ditto -c -k --keepParent "$APP" build/QuickMarkup.zip
+  echo "Created build/QuickMarkup.zip"
+fi
 
 if [ "${1:-}" = "--install" ]; then
   pkill -x QuickMarkup 2>/dev/null || true

@@ -45,9 +45,24 @@ Two-finger double-tap fits it to the screen. The copied image is always the area
 Every tool, color and size is also clickable in the toolbar next to the selection.
 Each capture starts with the red pen at 10 px.
 
-## Install
+## Download
 
-Tested on macOS 26 on Apple Silicon. Requires the Xcode Command Line Tools (`xcode-select --install`).
+Grab **QuickMarkup.zip** from the [latest release](https://github.com/21Suspect/QuickMarkup/releases/latest). It's a universal app for Apple Silicon and Intel Macs on macOS 14 or later.
+
+1. Unzip it and drag **QuickMarkup.app** into your Applications folder.
+2. The app isn't notarized (no paid Apple developer account), so macOS blocks the first launch. Remove the download flag once and it opens normally:
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/QuickMarkup.app
+   open /Applications/QuickMarkup.app
+   ```
+   Or open it once, then go to *System Settings → Privacy & Security* and click **Open Anyway**.
+3. Allow **Screen Recording** when asked (see [first run](#install)), then press **⌘⇧2**.
+
+If you'd rather not run a binary you didn't compile, build it yourself below. It's one source file.
+
+## Install (build from source)
+
+Requires the Xcode Command Line Tools (`xcode-select --install`). Tested on macOS 26.
 
 ```bash
 git clone https://github.com/21Suspect/QuickMarkup.git
