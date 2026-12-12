@@ -47,7 +47,7 @@ Each capture starts with the red pen at 10 px.
 
 ## Install
 
-Requires macOS 12 or later (Apple Silicon or Intel) and the Xcode Command Line Tools (`xcode-select --install`).
+Tested on macOS 26 on Apple Silicon. Requires the Xcode Command Line Tools (`xcode-select --install`).
 
 ```bash
 git clone https://github.com/21Suspect/QuickMarkup.git
