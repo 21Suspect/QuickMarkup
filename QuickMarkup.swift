@@ -27,6 +27,18 @@ let palette: [NSColor] = [
 let sizesPx: [CGFloat] = [1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 128, 192, 256]
 let ud = UserDefaults.standard
 
+// The real macOS screenshot crosshair (black cross + translucent circle), loaded from the system itself.
+let systemShotCursor: NSCursor = {
+    let dir = "/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/Versions/A/Resources/cursors/screenshotselection/"
+    if let img = NSImage(contentsOfFile: dir + "cursor.pdf") {
+        img.size = NSSize(width: 32, height: 32)
+        return NSCursor(image: img, hotSpot: NSPoint(x: 15, y: 15))
+    }
+    return .crosshair
+}()
+// The real "Screen Capture" sound.
+let captureSound = NSSound(contentsOfFile: "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/system/Screen Capture.aif", byReference: false)
+
 final class Canvas: NSView {
     let image: NSImage
     let pw: Int
@@ -57,7 +69,7 @@ final class Canvas: NSView {
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: drawingPhase ? .crosshair : systemShotCursor) }
     override func updateTrackingAreas() {
         trackingAreas.forEach(removeTrackingArea)
         addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .activeAlways, .inVisibleRect], owner: self, userInfo: nil))
@@ -182,6 +194,14 @@ final class Canvas: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         image.draw(in: bounds, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
+        if !drawingPhase {
+            if selecting, let s = sel {
+                NSColor(white: 0.8, alpha: 0.4).setFill()
+                NSBezierPath(rect: s).fill()
+            }
+            drawCoordLabel()
+            return
+        }
         NSColor.black.withAlphaComponent(0.4).setFill()
         NSBezierPath(rect: bounds).fill()
         guard let orig = sel, let s = shown else { return }
@@ -221,6 +241,34 @@ final class Canvas: NSView {
             ring.stroke()
             NSGraphicsContext.restoreGraphicsState()
         }
+    }
+
+    // MARK: system-style coordinate label (bottom right of the cursor)
+    func labelText() -> String? {
+        guard let m = mousePos else { return nil }
+        if selecting, let s = sel { return "\(Int(s.width))\n\(Int(s.height))" }
+        return "\(Int(m.x))\n\(Int(m.y))"
+    }
+    func labelRect() -> NSRect? {
+        guard let m = mousePos, let t = labelText() else { return nil }
+        let a = labelAttrs()
+        let sz = (t as NSString).size(withAttributes: a)
+        var x = m.x + 14, y = m.y + 14
+        if x + sz.width + 6 > bounds.width { x = m.x - 14 - sz.width }
+        if y + sz.height + 6 > bounds.height { y = m.y - 14 - sz.height }
+        return NSRect(x: x, y: y, width: sz.width, height: sz.height)
+    }
+    func labelAttrs() -> [NSAttributedString.Key: Any] {
+        let sh = NSShadow()
+        sh.shadowColor = NSColor.black.withAlphaComponent(0.75)
+        sh.shadowBlurRadius = 2.5
+        sh.shadowOffset = NSSize(width: 0, height: 1)
+        let ps = NSMutableParagraphStyle(); ps.alignment = .left; ps.lineSpacing = 1
+        return [.font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.white, .shadow: sh, .paragraphStyle: ps]
+    }
+    func drawCoordLabel() {
+        guard let r = labelRect(), let t = labelText() else { return }
+        (t as NSString).draw(in: r, withAttributes: labelAttrs())
     }
 
     // MARK: toolbar
@@ -336,8 +384,14 @@ final class Canvas: NSView {
         if let n = p { setNeedsDisplay(rr(n)) }
     }
 
+    func moveLabel(to p: NSPoint) {
+        if let r = labelRect() { setNeedsDisplay(r.insetBy(dx: -12, dy: -12)) }
+        mousePos = p
+        if let r = labelRect() { setNeedsDisplay(r.insetBy(dx: -12, dy: -12)) }
+    }
+
     override func mouseMoved(with e: NSEvent) {
-        guard drawingPhase else { return }
+        guard drawingPhase else { moveLabel(to: convert(e.locationInWindow, from: nil)); return }
         moveRing(to: convert(e.locationInWindow, from: nil))
     }
 
@@ -360,6 +414,7 @@ final class Canvas: NSView {
             pan = .zero
             selecting = true
             drawingPhase = false
+            window?.invalidateCursorRects(for: self)
         }
         needsDisplay = true
     }
@@ -369,6 +424,7 @@ final class Canvas: NSView {
         if selecting {
             let q = clamp(p)
             sel = NSRect(x: min(selStart.x, q.x), y: min(selStart.y, q.y), width: abs(selStart.x - q.x), height: abs(selStart.y - q.y)).integral
+            mousePos = q
             needsDisplay = true
         } else if var c = current {
             let cp = toContent(p)
@@ -384,6 +440,8 @@ final class Canvas: NSView {
         if selecting {
             selecting = false
             if let s = sel, s.width >= 4, s.height >= 4 { drawingPhase = true } else { sel = nil }
+            mousePos = convert(e.locationInWindow, from: nil)
+            window?.invalidateCursorRects(for: self)
             needsDisplay = true
         } else if var c = current {
             c.straight = e.modifierFlags.contains(.shift)
@@ -529,6 +587,7 @@ final class App: NSObject, NSApplicationDelegate {
                 let pb = NSPasteboard.general
                 pb.clearContents()
                 pb.setData(png, forType: .png)
+                captureSound?.stop(); captureSound?.play()
             }
             self?.window?.orderOut(nil)
             self?.window = nil
@@ -539,6 +598,7 @@ final class App: NSObject, NSApplicationDelegate {
         w.setFrame(f, display: true)
         w.makeKeyAndOrderFront(nil)
         w.makeFirstResponder(canvas)
+        canvas.mousePos = canvas.convert(w.mouseLocationOutsideOfEventStream, from: nil)
         w.invalidateCursorRects(for: canvas)
     }
 }
