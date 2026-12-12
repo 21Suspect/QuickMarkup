@@ -282,7 +282,7 @@ final class Canvas: NSView {
     var tbW: CGFloat = 640
     var tbLink: CADisplayLink?     // ticks at the display's own refresh rate (60 / 120 Hz ProMotion)
     var tbLast: CFTimeInterval = 0
-    let tbH: CGFloat = 38
+    let tbH: CGFloat = 40
 
     func toolbarTarget() -> NSPoint {
         let w = tbW, h = tbH
@@ -330,33 +330,44 @@ final class Canvas: NSView {
         if done { stopToolbarLink() }
     }
 
+    // Layout grid (pt): height 40, 4 inset all round, 32 pt circular slots, so the selected-tool circle is
+    // concentric with the pill's end caps. Colour slots 28, groups separated by a 14 pt gap with a hairline.
     func toolbarLayout() -> (bg: NSRect, items: [(NSRect, Item)], label: NSRect, hint: NSPoint)? {
         guard drawingPhase, sel != nil else { return nil }
-        let h: CGFloat = 38, pad: CGFloat = 8, gap: CGFloat = 12, hintW: CGFloat = 112
+        let h = tbH, inset: CGFloat = 4, slot = h - 2 * inset, gap: CGFloat = 14
         var rel: [(NSRect, Item)] = []
-        var cx = pad
-        for k in [Kind.pen, .arrow, .rect, .circle] { rel.append((NSRect(x: cx, y: 4, width: 30, height: h - 8), .tool(k))); cx += 30 }
+        var cx = inset
+        for k in [Kind.pen, .arrow, .rect, .circle] { rel.append((NSRect(x: cx, y: inset, width: slot, height: slot), .tool(k))); cx += slot }
         cx += gap
-        for i in 0..<palette.count { rel.append((NSRect(x: cx, y: 4, width: 26, height: h - 8), .color(i))); cx += 26 }
+        for i in 0..<palette.count { rel.append((NSRect(x: cx, y: inset, width: slot, height: slot), .color(i))); cx += slot }
         cx += gap
-        rel.append((NSRect(x: cx, y: 4, width: 24, height: h - 8), .size(-1))); cx += 24
-        let labelX = cx; cx += 54
-        rel.append((NSRect(x: cx, y: 4, width: 24, height: h - 8), .size(1))); cx += 24
-        cx += gap
-        let hintX = cx
-        let total = cx + hintW + pad
+        rel.append((NSRect(x: cx, y: inset, width: slot, height: slot), .size(-1))); cx += slot
+        let labelX = cx; cx += 56
+        rel.append((NSRect(x: cx, y: inset, width: slot, height: slot), .size(1))); cx += slot
+        let total = cx + inset
 
         tbW = total
         if tbPos == nil { tbPos = toolbarTarget() }
         let x = tbPos?.x ?? 0, y = tbPos?.y ?? 0
         let items = rel.map { (NSRect(x: $0.0.minX + x, y: $0.0.minY + y, width: $0.0.width, height: $0.0.height), $0.1) }
         return (NSRect(x: x, y: y, width: total, height: h), items,
-                NSRect(x: x + labelX, y: y + 4, width: 54, height: h - 8), NSPoint(x: x + hintX, y: y + h / 2 - 7))
+                NSRect(x: x + labelX, y: y + inset, width: 56, height: slot), NSPoint(x: x + cx, y: y + h / 2))
+    }
+
+    /// Draws a string so its ink is centred on `c`: horizontally by the real glyph bounds (digits differ in width),
+    /// vertically by the cap height (so every number shares one baseline).
+    func drawCentered(_ str: String, font: NSFont, color: NSColor, at c: NSPoint) {
+        let a: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: str, attributes: a))
+        let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+        let top = c.y + font.capHeight / 2 - font.ascender
+        (str as NSString).draw(at: NSPoint(x: c.x - ink.midX, y: top), withAttributes: a)
     }
 
     func drawToolbar() {
         guard let t = toolbarLayout() else { return }
-        let pill = NSBezierPath(roundedRect: t.bg, xRadius: t.bg.height / 2, yRadius: t.bg.height / 2)
+        let r = t.bg.height / 2
+        let pill = NSBezierPath(roundedRect: t.bg, xRadius: r, yRadius: r)
         NSGraphicsContext.saveGraphicsState()
         let sh = NSShadow()
         sh.shadowColor = NSColor.black.withAlphaComponent(0.35)
@@ -366,83 +377,73 @@ final class Canvas: NSView {
         NSColor(white: 0.13, alpha: 0.88).setFill()
         pill.fill()
         NSGraphicsContext.restoreGraphicsState()
-        NSColor(white: 1, alpha: 0.14).setStroke()
-        let edge = NSBezierPath(roundedRect: t.bg.insetBy(dx: 0.5, dy: 0.5), xRadius: t.bg.height / 2, yRadius: t.bg.height / 2)
+        let edge = NSBezierPath(roundedRect: t.bg.insetBy(dx: 0.5, dy: 0.5), xRadius: r - 0.5, yRadius: r - 0.5)
         edge.lineWidth = 1
+        NSColor(white: 1, alpha: 0.14).setStroke()
         edge.stroke()
-        // hairline separators between tool / color / size groups
-        var seps: [CGFloat] = []
+
+        // hairline dividers, centred in the gaps between the groups
         var lastKind = -1
-        for (r, item) in t.items {
+        NSColor(white: 1, alpha: 0.16).setFill()
+        for (ir, item) in t.items {
             var k = 0
             switch item { case .tool: k = 0; case .color: k = 1; case .size: k = 2 }
-            if lastKind != -1 && k != lastKind { seps.append(r.minX - 6) }
+            if lastKind != -1 && k != lastKind {
+                NSBezierPath(rect: NSRect(x: ir.minX - 7 - 0.5, y: t.bg.midY - 9, width: 1, height: 18)).fill()
+            }
             lastKind = k
         }
-        NSColor(white: 1, alpha: 0.16).setFill()
-        for x in seps { NSBezierPath(rect: NSRect(x: x, y: t.bg.minY + 10, width: 1, height: t.bg.height - 20)).fill() }
-        for (r, item) in t.items {
-            var selected = false
-            switch item {
-            case .tool(let k): selected = (k == tool)
-            case .color(let i): selected = (i == colorIdx)
-            case .size: break
-            }
-            if selected {
-                if case .tool = item {
-                    NSColor(white: 1, alpha: 0.22).setFill()
-                    NSBezierPath(roundedRect: r.insetBy(dx: 1, dy: 0), xRadius: 8, yRadius: 8).fill()
-                }
-            }
-            let c = NSPoint(x: r.midX, y: r.midY)
-            NSColor.white.setStroke()
-            NSColor.white.setFill()
+
+        for (ir, item) in t.items {
+            let c = NSPoint(x: ir.midX, y: ir.midY)
             switch item {
             case .tool(let k):
-                let p = NSBezierPath(); p.lineWidth = 1.8; p.lineCapStyle = .round; p.lineJoinStyle = .round
+                if k == tool {
+                    NSColor(white: 1, alpha: 0.22).setFill()
+                    let d = min(ir.width, ir.height)
+                    NSBezierPath(ovalIn: NSRect(x: c.x - d / 2, y: c.y - d / 2, width: d, height: d)).fill()
+                }
+                NSColor.white.setStroke()
+                let p = NSBezierPath(); p.lineWidth = 1.7; p.lineCapStyle = .round; p.lineJoinStyle = .round
                 switch k {
                 case .pen:
-                    p.move(to: NSPoint(x: c.x - 8, y: c.y + 4))
-                    p.curve(to: NSPoint(x: c.x + 8, y: c.y - 4), controlPoint1: NSPoint(x: c.x - 3, y: c.y - 10), controlPoint2: NSPoint(x: c.x + 2, y: c.y + 10))
+                    let cfg = NSImage.SymbolConfiguration(pointSize: 16, weight: .regular).applying(.init(paletteColors: [.white]))
+                    if let img = (NSImage(systemSymbolName: "pencil", accessibilityDescription: nil))?.withSymbolConfiguration(cfg) {
+                        let sz = img.size
+                        img.draw(in: NSRect(x: c.x - sz.width / 2, y: c.y - sz.height / 2, width: sz.width, height: sz.height),
+                                 from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+                    }
                 case .arrow:
                     p.move(to: NSPoint(x: c.x - 8, y: c.y + 7)); p.line(to: NSPoint(x: c.x + 8, y: c.y - 7))
                     p.move(to: NSPoint(x: c.x + 1, y: c.y - 7)); p.line(to: NSPoint(x: c.x + 8, y: c.y - 7)); p.line(to: NSPoint(x: c.x + 8, y: c.y))
                 case .rect:
-                    p.appendRect(NSRect(x: c.x - 8, y: c.y - 6, width: 16, height: 12))
+                    p.appendRoundedRect(NSRect(x: c.x - 8, y: c.y - 6, width: 16, height: 12), xRadius: 1.5, yRadius: 1.5)
                 case .circle:
-                    p.appendOval(in: NSRect(x: c.x - 8, y: c.y - 7, width: 16, height: 14))
+                    p.appendOval(in: NSRect(x: c.x - 7.5, y: c.y - 7.5, width: 15, height: 15))
                 }
                 p.stroke()
             case .color(let i):
-                let d: CGFloat = 17
+                if i == colorIdx {
+                    NSColor(white: 1, alpha: 0.22).setFill()
+                    let sd = min(ir.width, ir.height)
+                    NSBezierPath(ovalIn: NSRect(x: c.x - sd / 2, y: c.y - sd / 2, width: sd, height: sd)).fill()
+                }
+                let d: CGFloat = 18
                 let o = NSBezierPath(ovalIn: NSRect(x: c.x - d / 2, y: c.y - d / 2, width: d, height: d))
                 palette[i].setFill(); o.fill()
                 NSColor(white: 1, alpha: 0.28).setStroke(); o.lineWidth = 0.5; o.stroke()
-                if selected {
-                    let ring = NSBezierPath(ovalIn: NSRect(x: c.x - 12, y: c.y - 12, width: 24, height: 24))
-                    ring.lineWidth = 1.5
-                    NSColor.white.setStroke(); ring.stroke()
-                }
-                let col = palette[i]
-                let lum = col.redComponent * 0.299 + col.greenComponent * 0.587 + col.blueComponent * 0.114
-                let a: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 9, weight: .semibold),
-                                                         .foregroundColor: lum > 0.6 ? NSColor(white: 0, alpha: 0.7) : NSColor(white: 1, alpha: 0.85)]
-                let str = NSAttributedString(string: i == 9 ? "0" : "\(i + 1)", attributes: a)
-                let sz = str.size()
-                str.draw(at: NSPoint(x: c.x - sz.width / 2, y: c.y - sz.height / 2))
+                drawCentered(i == 9 ? "0" : "\(i + 1)", font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold),
+                             color: i == 9 ? NSColor(white: 0, alpha: 0.7) : NSColor.white, at: c)
             case .size(let d):
-                let p = NSBezierPath(); p.lineWidth = 2; p.lineCapStyle = .round
-                p.move(to: NSPoint(x: c.x - 5, y: c.y)); p.line(to: NSPoint(x: c.x + 5, y: c.y))
-                if d > 0 { p.move(to: NSPoint(x: c.x, y: c.y - 5)); p.line(to: NSPoint(x: c.x, y: c.y + 5)) }
+                let p = NSBezierPath(); p.lineWidth = 1.8; p.lineCapStyle = .round
+                NSColor.white.setStroke()
+                p.move(to: NSPoint(x: c.x - 5.5, y: c.y)); p.line(to: NSPoint(x: c.x + 5.5, y: c.y))
+                if d > 0 { p.move(to: NSPoint(x: c.x, y: c.y - 5.5)); p.line(to: NSPoint(x: c.x, y: c.y + 5.5)) }
                 p.stroke()
             }
         }
-        let la: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.white]
-        let ls = NSAttributedString(string: "\(Int(sizesPx[sizeIdx])) px", attributes: la)
-        let lsz = ls.size()
-        ls.draw(at: NSPoint(x: t.label.midX - lsz.width / 2, y: t.label.midY - lsz.height / 2))
-        let a: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor(white: 1, alpha: 0.5)]
-        NSAttributedString(string: "⏎ copy   ⎋ cancel", attributes: a).draw(at: t.hint)
+        drawCentered("\(Int(sizesPx[sizeIdx])) px", font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold),
+                     color: .white, at: NSPoint(x: t.label.midX, y: t.label.midY))
     }
 
     func apply(_ item: Item) {
@@ -492,6 +493,8 @@ final class Canvas: NSView {
             st.straight = e.modifierFlags.contains(.shift)
             current = st
             mousePos = p
+        } else if drawingPhase {
+            return   // clicking outside the frame does nothing (never starts a new selection)
         } else {
             selStart = clamp(p)
             sel = nil
