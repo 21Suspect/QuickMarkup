@@ -196,8 +196,13 @@ final class Canvas: NSView {
         image.draw(in: bounds, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
         if !drawingPhase {
             if selecting, let s = sel {
-                NSColor(white: 0.8, alpha: 0.4).setFill()
+                // fill/outline values measured from a reference capture of the real tool
+                NSColor(white: 0.48, alpha: 0.31).setFill()
                 NSBezierPath(rect: s).fill()
+                let o = NSBezierPath(rect: s.insetBy(dx: 0.5, dy: 0.5))
+                o.lineWidth = 1
+                NSColor(white: 1, alpha: 0.75).setStroke()
+                o.stroke()
             }
             drawCoordLabel()
             return
@@ -253,18 +258,18 @@ final class Canvas: NSView {
         guard let m = mousePos, let t = labelText() else { return nil }
         let a = labelAttrs()
         let sz = (t as NSString).size(withAttributes: a)
-        var x = m.x + 14, y = m.y + 14
-        if x + sz.width + 6 > bounds.width { x = m.x - 14 - sz.width }
-        if y + sz.height + 6 > bounds.height { y = m.y - 14 - sz.height }
+        var x = m.x + 10, y = m.y + 6
+        if x + sz.width + 6 > bounds.width { x = m.x - 10 - sz.width }
+        if y + sz.height + 6 > bounds.height { y = m.y - 6 - sz.height }
         return NSRect(x: x, y: y, width: sz.width, height: sz.height)
     }
     func labelAttrs() -> [NSAttributedString.Key: Any] {
         let sh = NSShadow()
-        sh.shadowColor = NSColor.black.withAlphaComponent(0.75)
-        sh.shadowBlurRadius = 2.5
-        sh.shadowOffset = NSSize(width: 0, height: 1)
-        let ps = NSMutableParagraphStyle(); ps.alignment = .left; ps.lineSpacing = 1
-        return [.font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.white, .shadow: sh, .paragraphStyle: ps]
+        sh.shadowColor = NSColor.white.withAlphaComponent(0.6)
+        sh.shadowBlurRadius = 1.5
+        sh.shadowOffset = .zero
+        let ps = NSMutableParagraphStyle(); ps.alignment = .left; ps.lineSpacing = 0
+        return [.font: NSFont.systemFont(ofSize: 9.5, weight: .semibold), .foregroundColor: NSColor(white: 0.1, alpha: 1), .shadow: sh, .paragraphStyle: ps]
     }
     func drawCoordLabel() {
         guard let r = labelRect(), let t = labelText() else { return }
