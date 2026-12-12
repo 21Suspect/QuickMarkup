@@ -58,6 +58,14 @@ Grab **QuickMarkup.zip** from the [latest release](https://github.com/21Suspect/
    Or open it once, then go to *System Settings → Privacy & Security* and click **Open Anyway**.
 3. Allow **Screen Recording** when asked (see [first run](#install)), then press **⌘⇧2**.
 
+**Quickest way:** paste this into Terminal. It downloads the latest release, installs it, removes the download flag and launches it:
+
+```bash
+cd /tmp && curl -sLO https://github.com/21Suspect/QuickMarkup/releases/latest/download/QuickMarkup.zip && unzip -qo QuickMarkup.zip && rm -rf /Applications/QuickMarkup.app && mv QuickMarkup.app /Applications/ && xattr -dr com.apple.quarantine /Applications/QuickMarkup.app && open /Applications/QuickMarkup.app
+```
+
+The same command is in [Install-QuickMarkup.command](Install-QuickMarkup.command), a file you can send to a friend. After downloading it, right-click it and choose **Open** (macOS blocks a plain double-click the first time).
+
 If you'd rather not run a binary you didn't compile, build it yourself below. It's one source file.
 
 ## Install (build from source)
