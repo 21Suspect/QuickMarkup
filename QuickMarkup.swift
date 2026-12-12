@@ -99,8 +99,8 @@ final class Canvas: NSView {
             pan.x = max(40 - w - s.minX, min(bounds.width - 40 - s.minX, pan.x))
             pan.y = max(40 - h - s.minY, min(bounds.height - 40 - s.minY, pan.y))
         }
-        if let t = oldTB { setNeedsDisplay(t.insetBy(dx: -8, dy: -8)) }
-        if let t = toolbarLayout()?.bg { setNeedsDisplay(t.insetBy(dx: -8, dy: -8)) }
+        if let t = oldTB { setNeedsDisplay(t.insetBy(dx: -40, dy: -40)) }
+        retargetToolbar()
         if let o = old { setNeedsDisplay(o.insetBy(dx: -6, dy: -6)) }
         if let n = shown { setNeedsDisplay(n.insetBy(dx: -6, dy: -6)) }
         if let m = mousePos { setNeedsDisplay(NSRect(x: m.x - 140, y: m.y - 140, width: 280, height: 280)) }
@@ -207,7 +207,7 @@ final class Canvas: NSView {
             drawCoordLabel()
             return
         }
-        NSColor.black.withAlphaComponent(0.4).setFill()
+        NSColor(white: 0.48, alpha: 0.31).setFill()
         NSBezierPath(rect: bounds).fill()
         guard let orig = sel, let s = shown else { return }
 
@@ -223,9 +223,9 @@ final class Canvas: NSView {
         drawContent(bounds)
         NSGraphicsContext.restoreGraphicsState()
 
-        let o = NSBezierPath(rect: s.insetBy(dx: -1, dy: -1))
-        o.lineWidth = 2
-        NSColor(srgbRed: 0.25, green: 0.6, blue: 1, alpha: 1).setStroke()
+        let o = NSBezierPath(rect: s.insetBy(dx: -0.5, dy: -0.5))
+        o.lineWidth = 1
+        NSColor(white: 1, alpha: 0.75).setStroke()
         o.stroke()
 
         guard drawingPhase && !selecting else { return }
@@ -277,8 +277,61 @@ final class Canvas: NSView {
     }
 
     // MARK: toolbar
+    // MARK: toolbar placement: always on screen, best spot for the visible part of the frame, eased (never jumps)
+    var tbPos: NSPoint?
+    var tbW: CGFloat = 640
+    var tbLink: CADisplayLink?     // ticks at the display's own refresh rate (60 / 120 Hz ProMotion)
+    var tbLast: CFTimeInterval = 0
+    let tbH: CGFloat = 38
+
+    func toolbarTarget() -> NSPoint {
+        let w = tbW, h = tbH
+        guard let s = shown else { return NSPoint(x: 6, y: 6) }
+        let screen = bounds.insetBy(dx: 6, dy: 6)
+        var a = s.intersection(screen)
+        if a.isNull || a.width < 1 || a.height < 1 {
+            let cx = max(screen.minX, min(screen.maxX, s.midX)), cy = max(screen.minY, min(screen.maxY, s.midY))
+            a = NSRect(x: cx, y: cy, width: 0, height: 0)
+        }
+        let x = max(6, min(a.midX - w / 2, bounds.width - w - 6))
+        var y = a.maxY + 10                                   // below the frame
+        if y + h > bounds.height - 6 { y = a.minY - 10 - h }   // else above it
+        if y < 6 { y = a.maxY - h - 10 }                       // else inside, at the bottom of what is visible
+        y = max(6, min(y, bounds.height - h - 6))
+        return NSPoint(x: x, y: y)
+    }
+
+    func retargetToolbar() {
+        guard drawingPhase, tbPos != nil else { return }
+        if tbLink == nil {
+            let l = displayLink(target: self, selector: #selector(tickToolbar(_:)))
+            l.add(to: .main, forMode: .common)
+            tbLast = CACurrentMediaTime()
+            tbLink = l
+        }
+    }
+
+    func stopToolbarLink() { tbLink?.invalidate(); tbLink = nil }
+
+    @objc func tickToolbar(_ link: CADisplayLink) {
+        guard let cur = tbPos else { stopToolbarLink(); return }
+        let now = link.timestamp
+        let dt = max(0.001, min(0.05, now - tbLast))
+        tbLast = now
+        let k = 1 - exp(-dt * 18)          // same feel at any refresh rate
+        let tgt = toolbarTarget()
+        let oldRect = NSRect(x: cur.x, y: cur.y, width: tbW, height: tbH)
+        var n = NSPoint(x: cur.x + (tgt.x - cur.x) * k, y: cur.y + (tgt.y - cur.y) * k)
+        let done = abs(tgt.x - n.x) < 0.5 && abs(tgt.y - n.y) < 0.5
+        if done { n = tgt }
+        tbPos = n
+        setNeedsDisplay(oldRect.insetBy(dx: -40, dy: -40))
+        setNeedsDisplay(NSRect(x: n.x, y: n.y, width: tbW, height: tbH).insetBy(dx: -40, dy: -40))
+        if done { stopToolbarLink() }
+    }
+
     func toolbarLayout() -> (bg: NSRect, items: [(NSRect, Item)], label: NSRect, hint: NSPoint)? {
-        guard let s = shown else { return nil }
+        guard drawingPhase, sel != nil else { return nil }
         let h: CGFloat = 38, pad: CGFloat = 8, gap: CGFloat = 12, hintW: CGFloat = 112
         var rel: [(NSRect, Item)] = []
         var cx = pad
@@ -293,11 +346,9 @@ final class Canvas: NSView {
         let hintX = cx
         let total = cx + hintW + pad
 
-        var x = s.midX - total / 2
-        x = max(6, min(x, bounds.width - total - 6))
-        var y = s.maxY + 10
-        if y + h > bounds.height - 6 { y = s.minY - 10 - h }
-        if y < 6 { y = s.maxY - h - 10 }
+        tbW = total
+        if tbPos == nil { tbPos = toolbarTarget() }
+        let x = tbPos?.x ?? 0, y = tbPos?.y ?? 0
         let items = rel.map { (NSRect(x: $0.0.minX + x, y: $0.0.minY + y, width: $0.0.width, height: $0.0.height), $0.1) }
         return (NSRect(x: x, y: y, width: total, height: h), items,
                 NSRect(x: x + labelX, y: y + 4, width: 54, height: h - 8), NSPoint(x: x + hintX, y: y + h / 2 - 7))
@@ -305,8 +356,31 @@ final class Canvas: NSView {
 
     func drawToolbar() {
         guard let t = toolbarLayout() else { return }
-        NSColor(white: 0.1, alpha: 0.92).setFill()
-        NSBezierPath(roundedRect: t.bg, xRadius: 10, yRadius: 10).fill()
+        let pill = NSBezierPath(roundedRect: t.bg, xRadius: t.bg.height / 2, yRadius: t.bg.height / 2)
+        NSGraphicsContext.saveGraphicsState()
+        let sh = NSShadow()
+        sh.shadowColor = NSColor.black.withAlphaComponent(0.35)
+        sh.shadowBlurRadius = 14
+        sh.shadowOffset = NSSize(width: 0, height: -4)
+        sh.set()
+        NSColor(white: 0.13, alpha: 0.88).setFill()
+        pill.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        NSColor(white: 1, alpha: 0.14).setStroke()
+        let edge = NSBezierPath(roundedRect: t.bg.insetBy(dx: 0.5, dy: 0.5), xRadius: t.bg.height / 2, yRadius: t.bg.height / 2)
+        edge.lineWidth = 1
+        edge.stroke()
+        // hairline separators between tool / color / size groups
+        var seps: [CGFloat] = []
+        var lastKind = -1
+        for (r, item) in t.items {
+            var k = 0
+            switch item { case .tool: k = 0; case .color: k = 1; case .size: k = 2 }
+            if lastKind != -1 && k != lastKind { seps.append(r.minX - 6) }
+            lastKind = k
+        }
+        NSColor(white: 1, alpha: 0.16).setFill()
+        for x in seps { NSBezierPath(rect: NSRect(x: x, y: t.bg.minY + 10, width: 1, height: t.bg.height - 20)).fill() }
         for (r, item) in t.items {
             var selected = false
             switch item {
@@ -315,8 +389,10 @@ final class Canvas: NSView {
             case .size: break
             }
             if selected {
-                NSColor(white: 1, alpha: 0.25).setFill()
-                NSBezierPath(roundedRect: r.insetBy(dx: 1, dy: 0), xRadius: 6, yRadius: 6).fill()
+                if case .tool = item {
+                    NSColor(white: 1, alpha: 0.22).setFill()
+                    NSBezierPath(roundedRect: r.insetBy(dx: 1, dy: 0), xRadius: 8, yRadius: 8).fill()
+                }
             }
             let c = NSPoint(x: r.midX, y: r.midY)
             NSColor.white.setStroke()
@@ -338,14 +414,19 @@ final class Canvas: NSView {
                 }
                 p.stroke()
             case .color(let i):
-                let d: CGFloat = 20
+                let d: CGFloat = 17
                 let o = NSBezierPath(ovalIn: NSRect(x: c.x - d / 2, y: c.y - d / 2, width: d, height: d))
                 palette[i].setFill(); o.fill()
-                NSColor(white: 0.55, alpha: 1).setStroke(); o.lineWidth = 1; o.stroke()
+                NSColor(white: 1, alpha: 0.28).setStroke(); o.lineWidth = 0.5; o.stroke()
+                if selected {
+                    let ring = NSBezierPath(ovalIn: NSRect(x: c.x - 12, y: c.y - 12, width: 24, height: 24))
+                    ring.lineWidth = 1.5
+                    NSColor.white.setStroke(); ring.stroke()
+                }
                 let col = palette[i]
                 let lum = col.redComponent * 0.299 + col.greenComponent * 0.587 + col.blueComponent * 0.114
-                let a: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 10, weight: .bold),
-                                                         .foregroundColor: lum > 0.6 ? NSColor.black : NSColor.white]
+                let a: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 9, weight: .semibold),
+                                                         .foregroundColor: lum > 0.6 ? NSColor(white: 0, alpha: 0.7) : NSColor(white: 1, alpha: 0.85)]
                 let str = NSAttributedString(string: i == 9 ? "0" : "\(i + 1)", attributes: a)
                 let sz = str.size()
                 str.draw(at: NSPoint(x: c.x - sz.width / 2, y: c.y - sz.height / 2))
@@ -360,7 +441,7 @@ final class Canvas: NSView {
         let ls = NSAttributedString(string: "\(Int(sizesPx[sizeIdx])) px", attributes: la)
         let lsz = ls.size()
         ls.draw(at: NSPoint(x: t.label.midX - lsz.width / 2, y: t.label.midY - lsz.height / 2))
-        let a: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor(white: 1, alpha: 0.65)]
+        let a: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor(white: 1, alpha: 0.5)]
         NSAttributedString(string: "⏎ copy   ⎋ cancel", attributes: a).draw(at: t.hint)
     }
 
@@ -418,6 +499,7 @@ final class Canvas: NSView {
             zoom = 1
             pan = .zero
             selecting = true
+            stopToolbarLink(); tbPos = nil
             drawingPhase = false
             window?.invalidateCursorRects(for: self)
         }
@@ -492,7 +574,7 @@ final class Canvas: NSView {
         if let n = Int(ch), n >= 0, n <= 9 { colorIdx = n == 0 ? 9 : n - 1 }
         else if ch == "w" { sizeIdx = min(sizesPx.count - 1, sizeIdx + 1) }
         else if ch == "s" { sizeIdx = max(0, sizeIdx - 1) }
-        else if ch == "p" { tool = .pen }
+        else if ch == "p" || ch == "q" { tool = .pen }
         else if ch == "a" { tool = .arrow }
         else if ch == "r" { tool = .rect }
         else if ch == "c" { tool = .circle }

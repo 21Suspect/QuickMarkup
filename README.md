@@ -34,7 +34,7 @@ Two-finger double-tap fits it to the screen. The copied image is always the area
 | Key | Action |
 |---|---|
 | `1` … `9`, `0` | Color: red, orange, yellow, green, cyan, blue, purple, pink, black, white |
-| `P` `A` `R` `C` | Tool: pen, arrow, rectangle, circle |
+| `P` or `Q`, `A`, `R`, `C` | Tool: pen, arrow, rectangle, circle |
 | `W` / `S` | Pen bigger / smaller: 1 px up to 256 px in 20 steps (hold to repeat) |
 | Hold `Shift` | Perfectly straight line (pen and arrow), square (rectangle), perfect circle (circle) |
 | Pinch / two-finger scroll | Zoom / move the selected area |
