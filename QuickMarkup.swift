@@ -6,8 +6,8 @@ import Carbon.HIToolbox
 // Default hotkey is Cmd+Shift+2. Change it with:
 //   defaults write com.local.quickmarkup hotkeyKey -int 20      (20 = the "3" key, 21 = "4")
 
-enum Kind: Int { case pen = 0, arrow, rect, circle }
-struct Stroke { var kind: Kind; var color: NSColor; var lw: CGFloat; var pts: [NSPoint]; var straight = false }
+enum Kind: Int { case pen = 0, arrow, rect, circle, text, fill, picker, eraser }
+struct Stroke { var kind: Kind; var color: NSColor; var lw: CGFloat; var pts: [NSPoint]; var straight = false; var text = ""; var fill: NSImage? = nil; var mask: [Bool] = []; var maskWidth = 0 }
 enum Item { case tool(Kind), color(Int), size(Int) }
 
 // keys 1...9 then 0
@@ -25,6 +25,11 @@ let palette: [NSColor] = [
 ]
 // pen sizes in output pixels
 let sizesPx: [CGFloat] = [1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 128, 192, 256]
+// past the end of the table every step is 25 % bigger, without a practical limit
+func sizePx(_ i: Int) -> CGFloat {
+    i < sizesPx.count ? sizesPx[i] : (sizesPx[sizesPx.count - 1] * pow(1.25, CGFloat(i - sizesPx.count + 1))).rounded()
+}
+let maxSizeIdx = sizesPx.count + 80     // about 10 billion px; only there so the number cannot overflow
 let ud = UserDefaults.standard
 
 // The real macOS screenshot crosshair (black cross + translucent circle), loaded from the system itself.
@@ -56,13 +61,20 @@ final class Canvas: NSView {
     var tool: Kind = .pen
     var colorIdx: Int = 0      // red
     var sizeIdx: Int = 6       // 10 px
+    var picked: NSColor?       // colour taken with the eyedropper; overrides the palette
+    var color: NSColor { picked ?? palette[colorIdx] }
+    var history: [[Stroke]] = []          // snapshots for Cmd+Z (covers drawing, filling and erasing)
+    var toolBeforePicker: Kind = .pen
+    var erasing: NSPoint?                 // last content point of an eraser drag
+    var erasedInDrag = false
+    var picking = false
 
     init(image: NSImage, pixelsWide: Int, size: NSSize) {
         self.image = image
         self.pw = pixelsWide
         super.init(frame: NSRect(origin: .zero, size: size))
         colorIdx = max(0, min(palette.count - 1, colorIdx))
-        sizeIdx = max(0, min(sizesPx.count - 1, sizeIdx))
+        sizeIdx = max(0, min(maxSizeIdx, sizeIdx))
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -77,7 +89,7 @@ final class Canvas: NSView {
     }
 
     var pxScale: CGFloat { CGFloat(pw) / bounds.width }          // output pixels per point
-    var lineWidth: CGFloat { sizesPx[sizeIdx] / pxScale }         // content points
+    var lineWidth: CGFloat { sizePx(sizeIdx) / pxScale }         // content points
 
     // MARK: geometry helpers
     func toContent(_ p: NSPoint) -> NSPoint {
@@ -140,6 +152,7 @@ final class Canvas: NSView {
         switch s.kind {
         case .pen, .arrow: return [f, l]
         case .rect, .circle: return [f, square(f, l)]
+        case .text, .fill, .picker, .eraser: return s.pts
         }
     }
 
@@ -147,6 +160,194 @@ final class Canvas: NSView {
     func drawContent(_ b: NSRect) {
         image.draw(in: b, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
         for s in strokes + (current.map { [$0] } ?? []) { draw(s) }
+    }
+
+    func textAttrs(_ s: Stroke) -> [NSAttributedString.Key: Any] {
+        [.font: NSFont.systemFont(ofSize: 14 / pxScale + s.lw * 1.6, weight: .semibold), .foregroundColor: s.color]
+    }
+
+    func drawCaret() {
+        guard let c = current, c.kind == .text, let o = c.pts.first else { return }
+        let a = textAttrs(c)
+        let lines = c.text.components(separatedBy: "\n")
+        let lh = ("Ag" as NSString).size(withAttributes: a).height
+        let lastW = ((lines.last ?? "") as NSString).size(withAttributes: a).width
+        c.color.setFill()
+        NSBezierPath(rect: NSRect(x: o.x + lastW, y: o.y + lh * CGFloat(lines.count - 1), width: 1.5 / zoom, height: lh)).fill()
+    }
+
+    // MARK: undo, eraser, eyedropper, fill bucket
+    func addStroke(_ st: Stroke) { history.append(strokes); strokes.append(st) }
+    func undo() {
+        guard let last = history.popLast() else { return }
+        strokes = last
+        invalidateSel()
+    }
+
+    func distance(_ p: NSPoint, _ a: NSPoint, _ b: NSPoint) -> CGFloat {
+        let dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy
+        let t = l2 > 0 ? max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2)) : 0
+        return hypot(p.x - a.x - t * dx, p.y - a.y - t * dy)
+    }
+    func near(_ p: NSPoint, _ line: [NSPoint], _ r: CGFloat) -> Bool {
+        if line.count == 1 { return hypot(p.x - line[0].x, p.y - line[0].y) <= r }
+        return zip(line, line.dropFirst()).contains { distance(p, $0.0, $0.1) <= r }
+    }
+    func hit(_ st: Stroke, _ p: NSPoint, _ radius: CGFloat) -> Bool {
+        let pts = points(st)
+        guard let f = pts.first, let l = pts.last else { return false }
+        let r = radius + st.lw / 2
+        switch st.kind {
+        case .pen: return near(p, pts, r)
+        case .arrow:
+            let ang = atan2(l.y - f.y, l.x - f.x), head = max(12, st.lw * 4)
+            let h1 = NSPoint(x: l.x - head * cos(ang - .pi / 6), y: l.y - head * sin(ang - .pi / 6))
+            let h2 = NSPoint(x: l.x - head * cos(ang + .pi / 6), y: l.y - head * sin(ang + .pi / 6))
+            return near(p, [f, l], r) || near(p, [h1, l, h2], r)
+        case .rect:
+            return near(p, [f, NSPoint(x: l.x, y: f.y), l, NSPoint(x: f.x, y: l.y), f], r)
+        case .circle:
+            let cx = (f.x + l.x) / 2, cy = (f.y + l.y) / 2, a = abs(l.x - f.x) / 2, b = abs(l.y - f.y) / 2
+            let ring = (0...96).map { i -> NSPoint in
+                let t = CGFloat(i) / 96 * 2 * .pi
+                return NSPoint(x: cx + a * cos(t), y: cy + b * sin(t))
+            }
+            return near(p, ring, r)
+        case .text:
+            let size = (st.text as NSString).size(withAttributes: textAttrs(st))
+            return NSRect(origin: f, size: size).insetBy(dx: -radius, dy: -radius).contains(p)
+        case .fill:
+            guard let area = sel, area.contains(p), st.maskWidth > 0 else { return false }
+            let x = Int((p.x - area.minX) * pxScale), y = Int((p.y - area.minY) * pxScale)
+            let i = y * st.maskWidth + x
+            return x >= 0 && x < st.maskWidth && i >= 0 && i < st.mask.count && st.mask[i]
+        case .picker, .eraser: return false
+        }
+    }
+    var eraserRadius: CGFloat { max(4 / zoom, lineWidth / 2) }
+    /// Removes every stroke touched on the way from a to b (sampled, so fast drags cannot jump over a line).
+    func erase(from a: NSPoint, to b: NSPoint) {
+        let r = eraserRadius
+        let steps = max(1, Int(hypot(b.x - a.x, b.y - a.y) / max(1 / zoom, r / 2)))
+        let samples = (0...steps).map { i -> NSPoint in
+            let t = CGFloat(i) / CGFloat(steps)
+            return NSPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+        }
+        let kept = strokes.filter { st in !samples.contains { hit(st, $0, r) } }
+        guard kept.count != strokes.count else { return }
+        if !erasedInDrag { history.append(strokes); erasedInDrag = true }
+        strokes = kept
+        invalidateSel()
+    }
+
+    /// The selected area with everything drawn so far, at output resolution (row 0 = top), in the screenshot's colour space.
+    func composite() -> CGContext? {
+        guard let s = sel else { return nil }
+        let ow = Int((s.width * pxScale).rounded()), oh = Int((s.height * pxScale).rounded())
+        guard ow > 0, oh > 0 else { return nil }
+        let info = CGImageAlphaInfo.premultipliedLast.rawValue
+        func make(_ cs: CGColorSpace) -> CGContext? {
+            CGContext(data: nil, width: ow, height: oh, bitsPerComponent: 8, bytesPerRow: ow * 4, space: cs, bitmapInfo: info)
+        }
+        let own = image.cgImage(forProposedRect: nil, context: nil, hints: nil)?.colorSpace
+        guard let cg = own.flatMap({ $0.model == .rgb ? make($0) : nil }) ?? make(CGColorSpace(name: CGColorSpace.sRGB)!) else { return nil }
+        cg.translateBy(x: 0, y: CGFloat(oh))
+        cg.scaleBy(x: pxScale, y: -pxScale)
+        cg.translateBy(x: -s.minX, y: -s.minY)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
+        drawContent(bounds)
+        NSGraphicsContext.restoreGraphicsState()
+        return cg
+    }
+    func pixel(at p: NSPoint, in cg: CGContext) -> (x: Int, y: Int)? {
+        guard let s = sel else { return nil }
+        let x = Int((p.x - s.minX) * pxScale), y = Int((p.y - s.minY) * pxScale)
+        guard x >= 0, y >= 0, x < cg.width, y < cg.height else { return nil }
+        return (x, y)
+    }
+    func pickColor(at p: NSPoint) {
+        guard let cg = composite(), let q = pixel(at: p, in: cg), let data = cg.data, let cs = cg.colorSpace else { return }
+        let px = data.assumingMemoryBound(to: UInt8.self) + q.y * cg.bytesPerRow + q.x * 4
+        let parts = [CGFloat(px[0]) / 255, CGFloat(px[1]) / 255, CGFloat(px[2]) / 255, 1]
+        if let c = CGColor(colorSpace: cs, components: parts), let ns = NSColor(cgColor: c) { picked = ns; needsDisplay = true }
+    }
+    /// Flood fill of the area of similar colour around p.
+    func fill(at p: NSPoint) {
+        guard let cg = composite(), let q = pixel(at: p, in: cg), let data = cg.data, let cs = cg.colorSpace,
+              let target = color.cgColor.converted(to: cs, intent: .defaultIntent, options: nil)?.components, target.count >= 3 else { return }
+        let w = cg.width, h = cg.height
+        let buf = data.assumingMemoryBound(to: UInt8.self)
+        let row = cg.bytesPerRow
+        let seed = buf + q.y * row + q.x * 4
+        let r0 = Int(seed[0]), g0 = Int(seed[1]), b0 = Int(seed[2])
+        let tolerance = 40
+        func similar(_ x: Int, _ y: Int) -> Bool {
+            let px = buf + y * row + x * 4
+            return abs(Int(px[0]) - r0) <= tolerance && abs(Int(px[1]) - g0) <= tolerance && abs(Int(px[2]) - b0) <= tolerance
+        }
+        var mask = [Bool](repeating: false, count: w * h)
+        var stack = [(q.x, q.y)]
+        while let (sx, y) = stack.popLast() {
+            if mask[y * w + sx] { continue }
+            var l = sx, r = sx
+            while l > 0, !mask[y * w + l - 1], similar(l - 1, y) { l -= 1 }
+            while r < w - 1, !mask[y * w + r + 1], similar(r + 1, y) { r += 1 }
+            for x in l...r { mask[y * w + x] = true }
+            for ny in [y - 1, y + 1] where ny >= 0 && ny < h {
+                var inRun = false
+                for x in l...r {
+                    let open = !mask[ny * w + x] && similar(x, ny)
+                    if open && !inRun { stack.append((x, ny)) }
+                    inRun = open
+                }
+            }
+        }
+        // grow by one pixel so the soft (anti-aliased) edge of lines is covered too
+        var grown = mask
+        for y in 0..<h {
+            for x in 0..<w where mask[y * w + x] {
+                if x > 0 { grown[y * w + x - 1] = true }
+                if x < w - 1 { grown[y * w + x + 1] = true }
+                if y > 0 { grown[(y - 1) * w + x] = true }
+                if y < h - 1 { grown[(y + 1) * w + x] = true }
+            }
+        }
+        guard let out = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let od = out.data?.assumingMemoryBound(to: UInt8.self) else { return }
+        let rgba = [UInt8((target[0] * 255).rounded()), UInt8((target[1] * 255).rounded()), UInt8((target[2] * 255).rounded()), 255]
+        for i in 0..<(w * h) {
+            for k in 0..<4 { od[i * 4 + k] = grown[i] ? rgba[k] : 0 }
+        }
+        guard let img = out.makeImage(), let s = sel else { return }
+        addStroke(Stroke(kind: .fill, color: color, lw: 0, pts: [p], fill: NSImage(cgImage: img, size: s.size), mask: grown, maskWidth: w))
+        invalidateSel()
+    }
+
+    func selectTool(_ k: Kind) {
+        if current?.kind == .text { commitText() }
+        if k == .picker && tool != .picker { toolBeforePicker = tool }
+        tool = k
+        needsDisplay = true
+    }
+
+    func commitText() {
+        if let c = current, c.kind == .text {
+            if !c.text.isEmpty { addStroke(c) }
+            current = nil
+            invalidateSel()
+        }
+    }
+
+    func handleEscape() {
+        if let c = current, c.kind == .text { current = nil; invalidateSel(); return }   // Esc while typing = drop the text
+        onDone?(false)
+    }
+
+    func handleReturn() {
+        if let c = current, c.kind == .text { commitText(); return }                      // Return while typing = finish the text
+        if drawingPhase { onDone?(true) }
     }
 
     func draw(_ s: Stroke) {
@@ -168,6 +369,11 @@ final class Canvas: NSView {
             path.move(to: first)
             for p in pts.dropFirst() { path.line(to: p) }
             path.stroke()
+        case .text:
+            (s.text as NSString).draw(at: first, withAttributes: textAttrs(s))
+        case .fill:
+            if let area = sel { s.fill?.draw(in: area, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil) }
+        case .picker, .eraser: return
         case .rect, .circle:
             guard let last = pts.last else { return }
             let r = NSRect(x: min(first.x, last.x), y: min(first.y, last.y),
@@ -221,6 +427,7 @@ final class Canvas: NSView {
         }
         NSGraphicsContext.current?.imageInterpolation = zoom > 4 ? .none : .high
         drawContent(bounds)
+        drawCaret()
         NSGraphicsContext.restoreGraphicsState()
 
         let o = NSBezierPath(rect: s.insetBy(dx: -0.5, dy: -0.5))
@@ -232,10 +439,10 @@ final class Canvas: NSView {
         drawToolbar()
 
         // brush size ring
-        if let m = mousePos, s.contains(m), !(toolbarLayout()?.bg.contains(m) ?? false) {
+        if ![.text, .fill, .picker].contains(tool), let m = mousePos, s.contains(m), !(toolbarLayout()?.bg.contains(m) ?? false) {
             NSGraphicsContext.saveGraphicsState()
             NSBezierPath(rect: s).addClip()
-            let d = max(2, lineWidth * zoom)
+            let d = max(2, (tool == .eraser ? eraserRadius * 2 : lineWidth) * zoom)
             let r = NSRect(x: m.x - d / 2, y: m.y - d / 2, width: d, height: d)
             let ring = NSBezierPath(ovalIn: r)
             ring.lineWidth = 2.5
@@ -279,7 +486,7 @@ final class Canvas: NSView {
     // MARK: toolbar
     // MARK: toolbar placement: always on screen, best spot for the visible part of the frame, eased (never jumps)
     var tbPos: NSPoint?
-    var tbW: CGFloat = 640
+    var tbW: CGFloat = 760
     var tbLink: CADisplayLink?     // ticks at the display's own refresh rate (60 / 120 Hz ProMotion)
     var tbLast: CFTimeInterval = 0
     let tbH: CGFloat = 40
@@ -337,12 +544,12 @@ final class Canvas: NSView {
         let h = tbH, inset: CGFloat = 4, slot = h - 2 * inset, gap: CGFloat = 14
         var rel: [(NSRect, Item)] = []
         var cx = inset
-        for k in [Kind.pen, .arrow, .rect, .circle] { rel.append((NSRect(x: cx, y: inset, width: slot, height: slot), .tool(k))); cx += slot }
+        for k in [Kind.pen, .arrow, .rect, .circle, .text, .fill, .picker, .eraser] { rel.append((NSRect(x: cx, y: inset, width: slot, height: slot), .tool(k))); cx += slot }
         cx += gap
         for i in 0..<palette.count { rel.append((NSRect(x: cx, y: inset, width: slot, height: slot), .color(i))); cx += slot }
         cx += gap
         rel.append((NSRect(x: cx, y: inset, width: slot, height: slot), .size(-1))); cx += slot
-        let labelX = cx; cx += 56
+        let labelX = cx; cx += 68
         rel.append((NSRect(x: cx, y: inset, width: slot, height: slot), .size(1))); cx += slot
         let total = cx + inset
 
@@ -351,7 +558,7 @@ final class Canvas: NSView {
         let x = tbPos?.x ?? 0, y = tbPos?.y ?? 0
         let items = rel.map { (NSRect(x: $0.0.minX + x, y: $0.0.minY + y, width: $0.0.width, height: $0.0.height), $0.1) }
         return (NSRect(x: x, y: y, width: total, height: h), items,
-                NSRect(x: x + labelX, y: y + inset, width: 56, height: slot), NSPoint(x: x + cx, y: y + h / 2))
+                NSRect(x: x + labelX, y: y + inset, width: 68, height: slot), NSPoint(x: x + cx, y: y + h / 2))
     }
 
     /// Draws a string so its ink is centred on `c`: horizontally by the real glyph bounds (digits differ in width),
@@ -405,25 +612,46 @@ final class Canvas: NSView {
                 }
                 NSColor.white.setStroke()
                 let p = NSBezierPath(); p.lineWidth = 1.7; p.lineCapStyle = .round; p.lineJoinStyle = .round
-                switch k {
-                case .pen:
-                    let cfg = NSImage.SymbolConfiguration(pointSize: 16, weight: .regular).applying(.init(paletteColors: [.white]))
-                    if let img = (NSImage(systemSymbolName: "pencil", accessibilityDescription: nil))?.withSymbolConfiguration(cfg) {
+                func symbol(_ name: String) {
+                    let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular).applying(.init(paletteColors: [.white]))
+                    if let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg) {
                         let sz = img.size
                         img.draw(in: NSRect(x: c.x - sz.width / 2, y: c.y - sz.height / 2, width: sz.width, height: sz.height),
                                  from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
                     }
+                }
+                switch k {
+                case .pen: symbol("pencil")
+                case .eraser: symbol("eraser")
+                case .picker: symbol("eyedropper")
+                case .fill:   // no paint bucket in SF Symbols, so it is drawn: tilted pail, handle and a drop
+                    p.move(to: NSPoint(x: c.x - 8, y: c.y)); p.line(to: NSPoint(x: c.x - 1, y: c.y - 7))
+                    p.line(to: NSPoint(x: c.x + 6, y: c.y)); p.line(to: NSPoint(x: c.x - 1, y: c.y + 7)); p.close()
+                    p.move(to: NSPoint(x: c.x - 8, y: c.y)); p.line(to: NSPoint(x: c.x + 6, y: c.y))
+                    p.move(to: NSPoint(x: c.x - 1, y: c.y - 7)); p.line(to: NSPoint(x: c.x - 4, y: c.y - 10))
+                    NSColor.white.setFill()
+                    let drop = NSBezierPath()
+                    drop.move(to: NSPoint(x: c.x + 8.5, y: c.y + 1.5))
+                    drop.curve(to: NSPoint(x: c.x + 8.5, y: c.y + 8), controlPoint1: NSPoint(x: c.x + 12, y: c.y + 5.5), controlPoint2: NSPoint(x: c.x + 11, y: c.y + 8))
+                    drop.curve(to: NSPoint(x: c.x + 8.5, y: c.y + 1.5), controlPoint1: NSPoint(x: c.x + 6, y: c.y + 8), controlPoint2: NSPoint(x: c.x + 5, y: c.y + 5.5))
+                    drop.fill()
                 case .arrow:
                     p.move(to: NSPoint(x: c.x - 8, y: c.y + 7)); p.line(to: NSPoint(x: c.x + 8, y: c.y - 7))
                     p.move(to: NSPoint(x: c.x + 1, y: c.y - 7)); p.line(to: NSPoint(x: c.x + 8, y: c.y - 7)); p.line(to: NSPoint(x: c.x + 8, y: c.y))
+                case .text: symbol("textformat")
                 case .rect:
                     p.appendRoundedRect(NSRect(x: c.x - 8, y: c.y - 6, width: 16, height: 12), xRadius: 1.5, yRadius: 1.5)
                 case .circle:
                     p.appendOval(in: NSRect(x: c.x - 7.5, y: c.y - 7.5, width: 15, height: 15))
                 }
                 p.stroke()
+                if k == .picker, let pc = picked {      // shows the colour that is currently picked
+                    let dot = NSBezierPath(ovalIn: NSRect(x: c.x + 3, y: c.y + 3, width: 10, height: 10))
+                    pc.setFill(); dot.fill()
+                    NSColor.white.setStroke(); dot.lineWidth = 1; dot.stroke()
+                }
             case .color(let i):
-                if i == colorIdx {
+                if i == colorIdx && picked == nil {
                     NSColor(white: 1, alpha: 0.22).setFill()
                     let sd = min(ir.width, ir.height)
                     NSBezierPath(ovalIn: NSRect(x: c.x - sd / 2, y: c.y - sd / 2, width: sd, height: sd)).fill()
@@ -442,16 +670,19 @@ final class Canvas: NSView {
                 p.stroke()
             }
         }
-        drawCentered("\(Int(sizesPx[sizeIdx])) px", font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold),
+        let px = sizePx(sizeIdx)
+        let label = px < 10000 ? "\(Int(px)) px" : px < 1e6 ? "\(Int(px / 1000))k px" : px < 1e9 ? "\(Int(px / 1e6))M px" : "\(Int(px / 1e9))G px"
+        drawCentered(label, font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold),
                      color: .white, at: NSPoint(x: t.label.midX, y: t.label.midY))
     }
 
     func apply(_ item: Item) {
         switch item {
-        case .tool(let k): tool = k
-        case .color(let i): colorIdx = i
-        case .size(let d): sizeIdx = max(0, min(sizesPx.count - 1, sizeIdx + d))
+        case .tool(let k): selectTool(k)
+        case .color(let i): colorIdx = i; picked = nil
+        case .size(let d): sizeIdx = max(0, min(maxSizeIdx, sizeIdx + d))
         }
+        if var c = current, c.kind == .text { c.color = color; c.lw = lineWidth; current = c }
         needsDisplay = true
     }
 
@@ -489,7 +720,23 @@ final class Canvas: NSView {
             return
         }
         if drawingPhase, let s = shown, s.contains(p) {
-            var st = Stroke(kind: tool, color: palette[colorIdx], lw: lineWidth, pts: [toContent(p)])
+            if current?.kind == .text { commitText() }          // clicking elsewhere finishes the text
+            if tool == .text {
+                current = Stroke(kind: .text, color: color, lw: lineWidth, pts: [toContent(p)])
+                mousePos = p
+                needsDisplay = true
+                return
+            }
+            if tool == .eraser {
+                let cp = toContent(p)
+                erasing = cp; erasedInDrag = false
+                erase(from: cp, to: cp)
+                moveRing(to: p)
+                return
+            }
+            if tool == .picker { picking = true; pickColor(at: toContent(p)); return }
+            if tool == .fill { fill(at: toContent(p)); return }
+            var st = Stroke(kind: tool, color: color, lw: lineWidth, pts: [toContent(p)])
             st.straight = e.modifierFlags.contains(.shift)
             current = st
             mousePos = p
@@ -499,6 +746,7 @@ final class Canvas: NSView {
             selStart = clamp(p)
             sel = nil
             strokes = []
+            history = []
             zoom = 1
             pan = .zero
             selecting = true
@@ -516,7 +764,14 @@ final class Canvas: NSView {
             sel = NSRect(x: min(selStart.x, q.x), y: min(selStart.y, q.y), width: abs(selStart.x - q.x), height: abs(selStart.y - q.y)).integral
             mousePos = q
             needsDisplay = true
-        } else if var c = current {
+        } else if let last = erasing {
+            let cp = toContent(p)
+            erase(from: last, to: cp)
+            erasing = cp
+            moveRing(to: p)
+        } else if picking {
+            if shown?.contains(p) == true { pickColor(at: toContent(p)) }
+        } else if var c = current, c.kind != .text {
             let cp = toContent(p)
             if c.kind == .pen { c.pts.append(cp) } else { c.pts = [c.pts[0], cp] }
             c.straight = e.modifierFlags.contains(.shift)
@@ -533,11 +788,16 @@ final class Canvas: NSView {
             mousePos = convert(e.locationInWindow, from: nil)
             window?.invalidateCursorRects(for: self)
             needsDisplay = true
-        } else if var c = current {
+        } else if erasing != nil {
+            erasing = nil
+        } else if picking {
+            picking = false
+            selectTool(toolBeforePicker)          // straight back to drawing with the new colour
+        } else if var c = current, c.kind != .text {
             c.straight = e.modifierFlags.contains(.shift)
             c.pts = points(c)
             c.straight = false
-            strokes.append(c)
+            addStroke(c)
             current = nil
             invalidateSel()
         }
@@ -567,20 +827,41 @@ final class Canvas: NSView {
     }
 
     override func keyDown(with e: NSEvent) {
-        if e.keyCode == 36 || e.keyCode == 76 { if drawingPhase { onDone?(true) }; return }
-        if e.keyCode == 53 { onDone?(false); return }
-        guard let ch = e.charactersIgnoringModifiers?.lowercased() else { return }
-        if e.modifierFlags.contains(.command) {
-            if ch == "z", !strokes.isEmpty { strokes.removeLast(); invalidateSel() }
+        if var c = current, c.kind == .text {
+            if e.keyCode == 53 { handleEscape(); return }
+            if e.keyCode == 36 || e.keyCode == 76 {
+                if e.modifierFlags.contains(.shift) { c.text += "\n"; current = c; invalidateSel() } else { commitText() }
+                return
+            }
+            if e.keyCode == 51 { if !c.text.isEmpty { c.text.removeLast(); current = c; invalidateSel() }; return }
+            if e.modifierFlags.contains(.command) {
+                if e.charactersIgnoringModifiers == "v", let str = NSPasteboard.general.string(forType: .string) { c.text += str; current = c; invalidateSel() }
+                return
+            }
+            if let chs = e.characters, !chs.isEmpty,
+               chs.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value != 127 && !(0xF700...0xF8FF).contains($0.value) }) {
+                c.text += chs; current = c; invalidateSel()
+            }
             return
         }
-        if let n = Int(ch), n >= 0, n <= 9 { colorIdx = n == 0 ? 9 : n - 1 }
-        else if ch == "w" { sizeIdx = min(sizesPx.count - 1, sizeIdx + 1) }
+        if e.keyCode == 36 || e.keyCode == 76 { handleReturn(); return }
+        if e.keyCode == 53 { handleEscape(); return }
+        guard let ch = e.charactersIgnoringModifiers?.lowercased() else { return }
+        if e.modifierFlags.contains(.command) {
+            if ch == "z" { undo() }
+            return
+        }
+        if let n = Int(ch), n >= 0, n <= 9 { colorIdx = n == 0 ? 9 : n - 1; picked = nil }
+        else if ch == "w" { sizeIdx = min(maxSizeIdx, sizeIdx + 1) }
         else if ch == "s" { sizeIdx = max(0, sizeIdx - 1) }
-        else if ch == "p" || ch == "q" { tool = .pen }
-        else if ch == "a" { tool = .arrow }
-        else if ch == "r" { tool = .rect }
-        else if ch == "c" { tool = .circle }
+        else if ch == "p" || ch == "q" { selectTool(.pen) }
+        else if ch == "a" { selectTool(.arrow) }
+        else if ch == "r" { selectTool(.rect) }
+        else if ch == "c" { selectTool(.circle) }
+        else if ch == "t" { selectTool(.text) }
+        else if ch == "f" { selectTool(.fill) }
+        else if ch == "i" { selectTool(.picker) }
+        else if ch == "e" { selectTool(.eraser) }
         else { return }
         needsDisplay = true
     }
@@ -613,7 +894,7 @@ final class Panel: NSPanel {
     override var canBecomeMain: Bool { true }
 }
 
-var hotKeyAction: (() -> Void)?
+var hotKeyAction: ((UInt32) -> Void)?
 
 final class App: NSObject, NSApplicationDelegate {
     var status: NSStatusItem!
@@ -629,16 +910,42 @@ final class App: NSObject, NSApplicationDelegate {
         m.addItem(withTitle: "Quit QuickMarkup", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         status.menu = m
 
-        hotKeyAction = { [weak self] in self?.capture() }
+        hotKeyAction = { [weak self] id in
+            switch id {
+            case 1: self?.capture()
+            case 2: (self?.window?.contentView as? Canvas)?.handleEscape()
+            case 3: (self?.window?.contentView as? Canvas)?.handleReturn()
+            default: break
+            }
+        }
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
-            DispatchQueue.main.async { hotKeyAction?() }
+        InstallEventHandler(GetApplicationEventTarget(), { _, ev, _ in
+            var hk = EventHotKeyID()
+            GetEventParameter(ev, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
+                              MemoryLayout<EventHotKeyID>.size, nil, &hk)
+            let id = hk.id
+            DispatchQueue.main.async { hotKeyAction?(id) }
             return noErr
         }, 1, &spec, nil, nil)
         var ref: EventHotKeyRef?
         RegisterEventHotKey(UInt32(ud.object(forKey: "hotkeyKey") as? Int ?? kVK_ANSI_2), UInt32(cmdKey | shiftKey),
                             EventHotKeyID(signature: OSType(0x514D4B31), id: 1),
                             GetApplicationEventTarget(), 0, &ref)
+    }
+
+    // While the overlay is up, Esc and Return are registered as system hotkeys, so they work on the very
+    // first press even if the overlay window has not become the key window yet.
+    var overlayKeys: [EventHotKeyRef] = []
+    func registerOverlayKeys() {
+        for (code, id) in [(kVK_Escape, 2), (kVK_Return, 3), (kVK_ANSI_KeypadEnter, 3)] {
+            var r: EventHotKeyRef?
+            if RegisterEventHotKey(UInt32(code), 0, EventHotKeyID(signature: OSType(0x514D4B31), id: UInt32(id)),
+                                   GetApplicationEventTarget(), 0, &r) == noErr, let r = r { overlayKeys.append(r) }
+        }
+    }
+    func unregisterOverlayKeys() {
+        overlayKeys.forEach { UnregisterEventHotKey($0) }
+        overlayKeys = []
     }
 
     @objc func capture() {
@@ -673,6 +980,7 @@ final class App: NSObject, NSApplicationDelegate {
         w.contentView = canvas
         w.isReleasedWhenClosed = false
         canvas.onDone = { [weak self] ok in
+            self?.unregisterOverlayKeys()
             if ok, let rep = canvas.flattened(), let png = rep.representation(using: .png, properties: [:]) {
                 let pb = NSPasteboard.general
                 pb.clearContents()
@@ -684,6 +992,7 @@ final class App: NSObject, NSApplicationDelegate {
             self?.busy = false
         }
         window = w
+        registerOverlayKeys()
         NSApp.activate(ignoringOtherApps: true)
         w.setFrame(f, display: true)
         w.makeKeyAndOrderFront(nil)

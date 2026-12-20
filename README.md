@@ -34,8 +34,11 @@ Two-finger double-tap fits it to the screen. The copied image is always the area
 | Key | Action |
 |---|---|
 | `1` … `9`, `0` | Color: red, orange, yellow, green, cyan, blue, purple, pink, black, white |
-| `P` or `Q`, `A`, `R`, `C` | Tool: pen, arrow, rectangle, circle |
-| `W` / `S` | Pen bigger / smaller: 1 px up to 256 px in 20 steps (hold to repeat) |
+| `P` or `Q`, `A`, `R`, `C`, `T` | Tool: pen, arrow, rectangle, circle, text |
+| `F` | Fill bucket: fills the area of similar colour you click |
+| `I` | Eyedropper: click to take a colour from the picture, then the previous tool is back |
+| `E` | Eraser: removes every whole line or shape you touch |
+| `W` / `S` | Pen bigger / smaller: from 1 px with no practical upper limit (hold to repeat) |
 | Hold `Shift` | Perfectly straight line (pen and arrow), square (rectangle), perfect circle (circle) |
 | Pinch / two-finger scroll | Zoom / move the selected area |
 | Two-finger double-tap | Fit to screen, and back |
