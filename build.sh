@@ -37,7 +37,7 @@ codesign --force --sign - --requirements '=designated => identifier "com.local.q
 echo "Built $APP"
 
 if [ "${1:-}" = "--zip" ]; then
-  ditto -c -k --keepParent "$APP" build/QuickMarkup.zip
+  ditto -c -k --norsrc --noextattr --keepParent "$APP" build/QuickMarkup.zip   # no ._ files: they break the signature
   echo "Created build/QuickMarkup.zip"
 fi
 
