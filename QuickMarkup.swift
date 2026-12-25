@@ -68,6 +68,11 @@ final class Canvas: NSView {
     var erasing: NSPoint?                 // last content point of an eraser drag
     var erasedInDrag = false
     var picking = false
+    var onPark: (() -> Void)?             // Tab: shrink into the corner
+    var live = false                      // after a park: the area outside the frame is the real, live screen
+    var chrome: CGFloat = 1               // opacity of the outline and toolbar (they fade in once the thumbnail has landed)
+    var chromeTimer: Timer?
+    var hideSelContent = false            // while the thumbnail flies back, only the thumbnail shows the picture
 
     init(image: NSImage, pixelsWide: Int, size: NSSize) {
         self.image = image
@@ -398,8 +403,29 @@ final class Canvas: NSView {
         }
     }
 
+    /// Fades the outline and toolbar (not the picture) in or out.
+    func fadeChrome(to target: CGFloat, duration: CFTimeInterval) {
+        chromeTimer?.invalidate()
+        let from = chrome, t0 = CACurrentMediaTime()
+        let tm = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] timer in
+            guard let self = self else { timer.invalidate(); return }
+            let k = min(1, (CACurrentMediaTime() - t0) / max(0.001, duration))
+            self.chrome = from + (target - from) * CGFloat(k * k * (3 - 2 * k))
+            self.invalidateSel()
+            if let t = self.toolbarLayout()?.bg { self.setNeedsDisplay(t.insetBy(dx: -40, dy: -40)) }
+            if k >= 1 { timer.invalidate(); self.chromeTimer = nil }
+        }
+        RunLoop.main.add(tm, forMode: .common)
+        chromeTimer = tm
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        image.draw(in: bounds, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
+        if live {
+            NSColor.clear.setFill()
+            bounds.fill(using: .copy)
+        } else {
+            image.draw(in: bounds, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
+        }
         if !drawingPhase {
             if selecting, let s = sel {
                 // fill/outline values measured from a reference capture of the real tool
@@ -414,29 +440,40 @@ final class Canvas: NSView {
             return
         }
         NSColor(white: 0.48, alpha: 0.31).setFill()
-        NSBezierPath(rect: bounds).fill()
+        let tint = NSBezierPath(rect: bounds)
+        if hideSelContent, let hole = shown { tint.append(NSBezierPath(rect: hole)); tint.windingRule = .evenOdd }   // the flying thumbnail owns that area
+        tint.fill()
         guard let orig = sel, let s = shown else { return }
 
         // zoomed / panned content, clipped to the selection frame
-        NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(rect: s).addClip()
-        if let cg = NSGraphicsContext.current?.cgContext {
-            cg.translateBy(x: orig.minX + pan.x, y: orig.minY + pan.y)
-            cg.scaleBy(x: zoom, y: zoom)
-            cg.translateBy(x: -orig.minX, y: -orig.minY)
+        if !hideSelContent {
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect: s).addClip()
+            if let cg = NSGraphicsContext.current?.cgContext {
+                cg.translateBy(x: orig.minX + pan.x, y: orig.minY + pan.y)
+                cg.scaleBy(x: zoom, y: zoom)
+                cg.translateBy(x: -orig.minX, y: -orig.minY)
+            }
+            NSGraphicsContext.current?.imageInterpolation = zoom > 4 ? .none : .high
+            drawContent(bounds)
+            drawCaret()
+            NSGraphicsContext.restoreGraphicsState()
         }
-        NSGraphicsContext.current?.imageInterpolation = zoom > 4 ? .none : .high
-        drawContent(bounds)
-        drawCaret()
-        NSGraphicsContext.restoreGraphicsState()
 
-        let o = NSBezierPath(rect: s.insetBy(dx: -0.5, dy: -0.5))
-        o.lineWidth = 1
-        NSColor(white: 1, alpha: 0.75).setStroke()
-        o.stroke()
+        if !hideSelContent {
+            let o = NSBezierPath(rect: s.insetBy(dx: -0.5, dy: -0.5))
+            o.lineWidth = 1
+            NSColor(white: 1, alpha: 0.75 * chrome).setStroke()
+            o.stroke()
+        }
 
         guard drawingPhase && !selecting else { return }
-        drawToolbar()
+        if chrome > 0.01 {
+            let cg = NSGraphicsContext.current?.cgContext
+            if chrome < 1 { cg?.setAlpha(chrome); cg?.beginTransparencyLayer(auxiliaryInfo: nil) }
+            drawToolbar()
+            if chrome < 1 { cg?.endTransparencyLayer(); cg?.setAlpha(1) }
+        }
 
         // brush size ring
         if ![.text, .fill, .picker].contains(tool), let m = mousePos, s.contains(m), !(toolbarLayout()?.bg.contains(m) ?? false) {
@@ -486,7 +523,7 @@ final class Canvas: NSView {
     // MARK: toolbar
     // MARK: toolbar placement: always on screen, best spot for the visible part of the frame, eased (never jumps)
     var tbPos: NSPoint?
-    var tbW: CGFloat = 760
+    var tbW: CGFloat = 700
     var tbLink: CADisplayLink?     // ticks at the display's own refresh rate (60 / 120 Hz ProMotion)
     var tbLast: CFTimeInterval = 0
     let tbH: CGFloat = 40
@@ -548,9 +585,10 @@ final class Canvas: NSView {
         cx += gap
         for i in 0..<palette.count { rel.append((NSRect(x: cx, y: inset, width: slot, height: slot), .color(i))); cx += slot }
         cx += gap
-        rel.append((NSRect(x: cx, y: inset, width: slot, height: slot), .size(-1))); cx += slot
-        let labelX = cx; cx += 68
-        rel.append((NSRect(x: cx, y: inset, width: slot, height: slot), .size(1))); cx += slot
+        let step: CGFloat = 24, labelW: CGFloat = 44           // compact: [−] 10 px [+]
+        rel.append((NSRect(x: cx, y: inset, width: step, height: slot), .size(-1))); cx += step
+        let labelX = cx; cx += labelW
+        rel.append((NSRect(x: cx, y: inset, width: step, height: slot), .size(1))); cx += step
         let total = cx + inset
 
         tbW = total
@@ -558,7 +596,7 @@ final class Canvas: NSView {
         let x = tbPos?.x ?? 0, y = tbPos?.y ?? 0
         let items = rel.map { (NSRect(x: $0.0.minX + x, y: $0.0.minY + y, width: $0.0.width, height: $0.0.height), $0.1) }
         return (NSRect(x: x, y: y, width: total, height: h), items,
-                NSRect(x: x + labelX, y: y + inset, width: 68, height: slot), NSPoint(x: x + cx, y: y + h / 2))
+                NSRect(x: x + labelX, y: y + inset, width: labelW, height: slot), NSPoint(x: x + cx, y: y + h / 2))
     }
 
     /// Draws a string so its ink is centred on `c`: horizontally by the real glyph bounds (digits differ in width),
@@ -665,14 +703,14 @@ final class Canvas: NSView {
             case .size(let d):
                 let p = NSBezierPath(); p.lineWidth = 1.8; p.lineCapStyle = .round
                 NSColor.white.setStroke()
-                p.move(to: NSPoint(x: c.x - 5.5, y: c.y)); p.line(to: NSPoint(x: c.x + 5.5, y: c.y))
-                if d > 0 { p.move(to: NSPoint(x: c.x, y: c.y - 5.5)); p.line(to: NSPoint(x: c.x, y: c.y + 5.5)) }
+                p.move(to: NSPoint(x: c.x - 5, y: c.y)); p.line(to: NSPoint(x: c.x + 5, y: c.y))
+                if d > 0 { p.move(to: NSPoint(x: c.x, y: c.y - 5)); p.line(to: NSPoint(x: c.x, y: c.y + 5)) }
                 p.stroke()
             }
         }
         let px = sizePx(sizeIdx)
         let label = px < 10000 ? "\(Int(px)) px" : px < 1e6 ? "\(Int(px / 1000))k px" : px < 1e9 ? "\(Int(px / 1e6))M px" : "\(Int(px / 1e9))G px"
-        drawCentered(label, font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold),
+        drawCentered(label, font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
                      color: .white, at: NSPoint(x: t.label.midX, y: t.label.midY))
     }
 
@@ -827,6 +865,10 @@ final class Canvas: NSView {
     }
 
     override func keyDown(with e: NSEvent) {
+        if e.keyCode == 48 {                                   // Tab: park the screenshot in the corner
+            if drawingPhase, !picking, erasing == nil, current == nil || current?.kind == .text { onPark?() }
+            return
+        }
         if var c = current, c.kind == .text {
             if e.keyCode == 53 { handleEscape(); return }
             if e.keyCode == 36 || e.keyCode == 76 {
@@ -894,27 +936,170 @@ final class Panel: NSPanel {
     override var canBecomeMain: Bool { true }
 }
 
+/// Small always-on-top picture of the parked screenshot (bottom right corner).
+final class ThumbPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+    let thumb: ThumbView
+    init(frame: NSRect, image: CGImage, corner: CGFloat) {
+        thumb = ThumbView(frame: NSRect(origin: .zero, size: frame.size), image: image, corner: corner)
+        super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        level = .screenSaver
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        isReleasedWhenClosed = false
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        contentView = thumb
+    }
+}
+
+final class ThumbView: NSView {
+    var onEdit: (() -> Void)?, onCopy: (() -> Void)?, onDiscard: (() -> Void)?
+    var onDragBegan: (() -> Void)?, onDragMoved: ((NSRect) -> Void)?, onDragEnded: (() -> Void)?
+    let closeButton = NSView()
+    private var downOnClose = false
+    private var didDrag = false
+    private var dragMouse = NSPoint.zero, dragOrigin = NSPoint.zero
+
+    init(frame: NSRect, image: CGImage, corner: CGFloat) {
+        super.init(frame: frame)
+        wantsLayer = true
+        autoresizingMask = [.width, .height]
+        layer?.contents = image
+        layer?.contentsGravity = .resize
+        layer?.minificationFilter = .trilinear
+        layer?.magnificationFilter = .linear
+        layer?.masksToBounds = true
+        layer?.cornerRadius = corner
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor(white: 1, alpha: 0.75).cgColor
+        closeButton.wantsLayer = true
+        closeButton.frame = NSRect(x: 8, y: frame.height - 28, width: 20, height: 20)
+        closeButton.autoresizingMask = [.maxXMargin, .minYMargin]
+        closeButton.layer?.backgroundColor = NSColor(white: 0.1, alpha: 0.78).cgColor
+        closeButton.layer?.cornerRadius = 10
+        closeButton.layer?.borderWidth = 0.5
+        closeButton.layer?.borderColor = NSColor(white: 1, alpha: 0.35).cgColor
+        closeButton.alphaValue = 0
+        let cross = CAShapeLayer()
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: 6.5, y: 6.5)); path.addLine(to: CGPoint(x: 13.5, y: 13.5))
+        path.move(to: CGPoint(x: 13.5, y: 6.5)); path.addLine(to: CGPoint(x: 6.5, y: 13.5))
+        cross.path = path
+        cross.strokeColor = NSColor.white.cgColor
+        cross.lineWidth = 1.6
+        cross.lineCap = .round
+        closeButton.layer?.addSublayer(cross)
+        addSubview(closeButton)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func setCorner(_ r: CGFloat, duration: CFTimeInterval, timing: CAMediaTimingFunction) {
+        guard let l = layer else { return }
+        let a = CABasicAnimation(keyPath: "cornerRadius")
+        a.fromValue = l.cornerRadius; a.toValue = r; a.duration = duration; a.timingFunction = timing
+        l.cornerRadius = r
+        l.add(a, forKey: "cornerRadius")
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+    override func updateTrackingAreas() {
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil))
+        super.updateTrackingAreas()
+    }
+    override func mouseEntered(with e: NSEvent) { NSAnimationContext.runAnimationGroup { $0.duration = 0.15; closeButton.animator().alphaValue = 1 } }
+    override func mouseExited(with e: NSEvent) { NSAnimationContext.runAnimationGroup { $0.duration = 0.2; closeButton.animator().alphaValue = 0 } }
+    override func mouseDown(with e: NSEvent) {
+        downOnClose = closeButton.frame.insetBy(dx: -4, dy: -4).contains(convert(e.locationInWindow, from: nil))
+        didDrag = false
+        dragMouse = NSEvent.mouseLocation
+        dragOrigin = window?.frame.origin ?? .zero
+    }
+    override func mouseDragged(with e: NSEvent) {
+        guard !downOnClose, let w = window else { return }
+        let m = NSEvent.mouseLocation
+        if !didDrag {
+            guard hypot(m.x - dragMouse.x, m.y - dragMouse.y) > 4 else { return }     // a click is not a drag
+            didDrag = true
+            onDragBegan?()
+            NSCursor.closedHand.push()
+        }
+        w.setFrameOrigin(NSPoint(x: dragOrigin.x + m.x - dragMouse.x, y: dragOrigin.y + m.y - dragMouse.y))
+        onDragMoved?(w.frame)
+    }
+    override func mouseUp(with e: NSEvent) {
+        if didDrag { didDrag = false; NSCursor.pop(); onDragEnded?(); return }
+        let p = convert(e.locationInWindow, from: nil)
+        guard bounds.contains(p) else { return }
+        if downOnClose { if closeButton.frame.insetBy(dx: -4, dy: -4).contains(p) { onDiscard?() } } else { onEdit?() }
+    }
+    override func rightMouseDown(with e: NSEvent) {
+        let m = NSMenu()
+        for (title, sel) in [("Continue editing", #selector(menuEdit)), ("Copy to clipboard", #selector(menuCopy)), ("Discard", #selector(menuDiscard))] {
+            m.addItem(withTitle: title, action: sel, keyEquivalent: "").target = self
+        }
+        NSMenu.popUpContextMenu(m, with: e, for: self)
+    }
+    @objc func menuEdit() { onEdit?() }
+    @objc func menuCopy() { onCopy?() }
+    @objc func menuDiscard() { onDiscard?() }
+}
+
 var hotKeyAction: ((UInt32) -> Void)?
 
-final class App: NSObject, NSApplicationDelegate {
+/// One screenshot: its full-screen editing overlay and, while parked, its little always-on-top thumbnail.
+final class Session {
+    let canvas: Canvas
+    let window: Panel
+    var thumb: ThumbPanel?
+    var base = NSRect.zero          // where the thumbnail wants to be (before the Dock gets out of the way)
+    var target = NSRect.zero        // where it is heading / resting now
+    var parked = false
+    var esc: [Int: Int] = [:]   // escape direction chosen per obstacle (sticky, so corners cannot make it flip back and forth)
+    var pos: NSPoint?               // exact (sub-point) position while easing; window frames themselves are rounded
+    var flying = false              // a park / unpark glide owns the thumbnail right now
+    init(canvas: Canvas, window: Panel) { self.canvas = canvas; self.window = window }
+}
+
+final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var status: NSStatusItem!
-    var busy = false
-    var window: Panel?
+    let finderCut = FinderCut()
+    var finderCutItem: NSMenuItem!
+    var trustTimer: Timer?
+    var finderCutOn: Bool { ud.object(forKey: "finderCut") as? Bool ?? true }
+    var busy = false                     // a capture is being taken or an overlay is up
+    var active: Session?                 // the screenshot being edited right now
+    var parkedSessions: [Session] = []   // any number of parked screenshots
+    var animating = false                // a park / unpark glide is running
+    var dragging = false
+    var dockShowing = false
+    var dockTimer: Timer?
+    let dockExtent: CGFloat = 72         // estimated height of the Dock; macOS does not tell other apps its exact size
+    let glide = CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)     // fast start, long soft landing
+    let glideTime: CFTimeInterval = 0.45
 
     func applicationDidFinishLaunching(_ n: Notification) {
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         status.button?.image = NSImage(systemSymbolName: "pencil.tip.crop.circle", accessibilityDescription: "QuickMarkup")
         let m = NSMenu()
         m.addItem(withTitle: "Capture", action: #selector(capture), keyEquivalent: "").target = self
+        finderCutItem = m.addItem(withTitle: "", action: #selector(toggleFinderCut), keyEquivalent: "")
+        finderCutItem.target = self
+        m.delegate = self
         m.addItem(.separator())
         m.addItem(withTitle: "Quit QuickMarkup", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         status.menu = m
+        menuNeedsUpdate(m)
+        if finderCutOn { enableFinderCut() }
 
         hotKeyAction = { [weak self] id in
             switch id {
             case 1: self?.capture()
-            case 2: (self?.window?.contentView as? Canvas)?.handleEscape()
-            case 3: (self?.window?.contentView as? Canvas)?.handleReturn()
+            case 2: self?.active?.canvas.handleEscape()
+            case 3: self?.active?.canvas.handleReturn()
             default: break
             }
         }
@@ -933,10 +1118,36 @@ final class App: NSObject, NSApplicationDelegate {
                             GetApplicationEventTarget(), 0, &ref)
     }
 
-    // While the overlay is up, Esc and Return are registered as system hotkeys, so they work on the very
+    // MARK: Cmd+X in Finder
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        let waiting = finderCutOn && !finderCut.running
+        finderCutItem.title = waiting ? "Cut Files with ⌘X: Allow in Accessibility…" : "Cut Files with ⌘X in Finder"
+        finderCutItem.state = !finderCutOn ? .off : waiting ? .mixed : .on
+    }
+
+    /// Asks for the permission if needed and starts as soon as it is granted.
+    func enableFinderCut() {
+        let ask = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        if AXIsProcessTrustedWithOptions(ask) { finderCut.start() }
+        trustTimer?.invalidate(); trustTimer = nil
+        guard !finderCut.running else { return }
+        trustTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] t in
+            self?.finderCut.start()
+            if self?.finderCut.running != false { t.invalidate() }
+        }
+    }
+
+    @objc func toggleFinderCut() {
+        if finderCutOn && !finderCut.running { enableFinderCut(); return }
+        ud.set(!finderCutOn, forKey: "finderCut")
+        if finderCutOn { enableFinderCut() } else { trustTimer?.invalidate(); finderCut.stop() }
+    }
+
+    // While an overlay is up, Esc and Return are registered as system hotkeys, so they work on the very
     // first press even if the overlay window has not become the key window yet.
     var overlayKeys: [EventHotKeyRef] = []
     func registerOverlayKeys() {
+        guard overlayKeys.isEmpty else { return }
         for (code, id) in [(kVK_Escape, 2), (kVK_Return, 3), (kVK_ANSI_KeypadEnter, 3)] {
             var r: EventHotKeyRef?
             if RegisterEventHotKey(UInt32(code), 0, EventHotKeyID(signature: OSType(0x514D4B31), id: UInt32(id)),
@@ -948,9 +1159,386 @@ final class App: NSObject, NSApplicationDelegate {
         overlayKeys = []
     }
 
-    @objc func capture() {
-        guard !busy else { return }
+    /// Where the selected picture is on screen right now (AppKit screen coordinates).
+    func screenRect(of canvas: Canvas) -> NSRect? {
+        guard let s = canvas.shown, let w = canvas.window else { return nil }
+        let f = w.frame
+        return NSRect(x: f.minX + s.minX, y: f.maxY - s.maxY, width: s.width, height: s.height)
+    }
+
+    // MARK: where parked thumbnails live
+    // Every thumbnail has a wish position (`base`). New ones wish for the bottom right corner. The layout then keeps every
+    // thumbnail one margin (20 pt, the same as the distance to the screen edge) away from all others, like magnets
+    // that repel: the newest (or the one you are dragging) holds its place and older ones are pushed away.
+    let margin: CGFloat = 20
+    var draggedSession: Session?
+    var thumbLink: CADisplayLink?
+    var thumbLast: CFTimeInterval = 0
+    var thumbQuiet = 0
+    var activity: NSObjectProtocol?      // keeps macOS from throttling (App Nap) the app while thumbnails glide
+
+    func screen(at r: NSRect) -> NSScreen {
+        let c = NSPoint(x: r.midX, y: r.midY)
+        return NSScreen.screens.first { NSMouseInRect(c, $0.frame, false) } ?? NSScreen.main!
+    }
+    func thumbSize(for size: NSSize) -> NSSize {
+        var k = min(1, 300 / size.width, 220 / size.height)
+        k = max(k, min(1, 72 / max(1, min(size.width, size.height))))
+        return NSSize(width: max(24, (size.width * k).rounded()), height: max(24, (size.height * k).rounded()))
+    }
+    func spawnFrame(size: NSSize, on scr: NSScreen) -> NSRect {
+        let vf = scr.visibleFrame
+        return NSRect(x: vf.maxX - margin - size.width, y: vf.minY + margin, width: size.width, height: size.height)
+    }
+    func clampToScreen(_ r: NSRect) -> NSRect {
+        let vf = screen(at: r).visibleFrame.insetBy(dx: 6, dy: 6)
+        var o = r
+        o.origin.x = max(vf.minX, min(o.origin.x, vf.maxX - o.width))
+        o.origin.y = max(vf.minY, min(o.origin.y, vf.maxY - o.height))
+        return o
+    }
+    /// Magnet: close to a corner or edge margin of the usable area, it settles exactly on it.
+    func snapped(_ r: NSRect) -> NSRect {
+        var o = clampToScreen(r)
+        let vf = screen(at: o).visibleFrame, pull: CGFloat = 36
+        if abs(o.minX - (vf.minX + margin)) < pull { o.origin.x = vf.minX + margin }
+        if abs(o.maxX - (vf.maxX - margin)) < pull { o.origin.x = vf.maxX - margin - o.width }
+        if abs(o.minY - (vf.minY + margin)) < pull { o.origin.y = vf.minY + margin }
+        if abs(o.maxY - (vf.maxY - margin)) < pull { o.origin.y = vf.maxY - margin - o.height }
+        return o
+    }
+
+    /// Where a thumbnail may rest: the usable screen minus one margin on every side (and minus the Dock while it is up).
+    func restArea(for r: NSRect) -> NSRect {
+        let scr = screen(at: r), f = scr.frame
+        var a = scr.visibleFrame.insetBy(dx: margin, dy: margin)
+        if dockShowing {
+            switch dockEdge() {
+            case "left":  a.origin.x = max(a.minX, f.minX + dockExtent + 8); a.size.width = scr.visibleFrame.maxX - margin - a.minX
+            case "right": a.size.width = min(a.maxX, f.maxX - dockExtent - 8) - a.minX
+            default:      a.origin.y = max(a.minY, f.minY + dockExtent + 8); a.size.height = scr.visibleFrame.maxY - margin - a.minY
+            }
+        }
+        return a
+    }
+    func tooClose(_ a: NSRect, _ b: NSRect) -> Bool {
+        a.minX < b.maxX + margin - 0.01 && b.minX < a.maxX + margin - 0.01 && a.minY < b.maxY + margin - 0.01 && b.minY < a.maxY + margin - 0.01
+    }
+    func clamp(_ r: NSRect, to a: NSRect) -> NSRect {
+        var o = r
+        o.origin.x = max(a.minX, min(o.origin.x, a.maxX - o.width))
+        o.origin.y = max(a.minY, min(o.origin.y, a.maxY - o.height))
+        return o
+    }
+    // MARK: particle simulation
+    // Thumbnails are soft particles. Dragged / arriving ones are fixed obstacles. Everything else is pushed out of their
+    // margin zone a little each frame (never a jump), is pulled back toward its wish spot when nothing is in the way,
+    // and is kept inside the usable screen. Because it is stepped continuously, motion is always smooth.
+    func relayout(dragged: Session? = nil) { startThumbLink() }
+
+    /// How deep `a` sits inside the keep-apart zone around `b` (negative = just outside it), and the cheapest direction
+    /// to leave it in. Directions that would squeeze `a` against the edge of its area are avoided when another one has room.
+    func intrusion(_ a: NSRect, _ b: NSRect, area: NSRect, prefer: Int?) -> (pen: CGFloat, dx: CGFloat, dy: CGFloat, dir: Int)? {
+        let px = min(a.maxX + margin - b.minX, b.maxX + margin - a.minX)
+        let py = min(a.maxY + margin - b.minY, b.maxY + margin - a.minY)
+        guard px > -0.5, py > -0.5 else { return nil }
+        // need to move: left, right, down, up
+        let options: [(need: CGFloat, dx: CGFloat, dy: CGFloat, room: CGFloat)] = [
+            (a.maxX + margin - b.minX, -1, 0, a.minX - area.minX),
+            (b.maxX + margin - a.minX, 1, 0, area.maxX - a.maxX),
+            (a.maxY + margin - b.minY, 0, -1, a.minY - area.minY),
+            (b.maxY + margin - a.minY, 0, 1, area.maxY - a.maxY),
+        ]
+        var idx: Int
+        if let p = prefer, options[p].room >= 1 || options[p].need <= 0 {
+            idx = p                                                              // keep going the way we started
+        } else {
+            let roomy = options.indices.filter { options[$0].room >= min(options[$0].need, 40) }
+            idx = (roomy.isEmpty ? Array(options.indices) : roomy).min { options[$0].need < options[$1].need }!
+        }
+        let o = options[idx]
+        return (max(o.need, 0), o.dx, o.dy, idx)
+    }
+
+    func startThumbLink() {
+        guard thumbLink == nil else { return }
+        let l = (NSScreen.main ?? NSScreen.screens[0]).displayLink(target: self, selector: #selector(tickThumbs(_:)))
+        l.add(to: .main, forMode: .common)
+        thumbLast = CACurrentMediaTime()
+        thumbLink = l
+        thumbQuiet = 0
+        activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "Gliding thumbnails")
+    }
+    func stopThumbLink() {
+        thumbLink?.invalidate(); thumbLink = nil
+        if let a = activity { ProcessInfo.processInfo.endActivity(a); activity = nil }
+    }
+
+    @objc func tickThumbs(_ link: CADisplayLink) {
+        let dt = max(0.001, min(0.05, link.timestamp - thumbLast))
+        thumbLast = link.timestamp
+        let all = parkedSessions.filter { $0.thumb != nil }
+        let dyn = all.filter { !$0.flying && $0 !== draggedSession }
+        var fixed: [NSRect] = all.filter { $0.flying }.map { $0.target }          // arriving ones count at their destination
+        if let d = draggedSession?.thumb { fixed.append(d.frame) }
+        for s in dyn {                                                           // follow anything else that moved a thumbnail
+            let f = s.thumb!.frame.origin
+            if s.pos == nil || abs(s.pos!.x - f.x) > 1 || abs(s.pos!.y - f.y) > 1 { s.pos = f }
+        }
+        let steps = 3, h = CGFloat(dt) / CGFloat(steps)
+        let pairGain = 1 - exp(-h * 120), wallGain = 1 - exp(-h * 14), homeGain = 1 - exp(-h * 7)
+        let cap = 3000 * h                                                       // nothing ever moves faster than 3000 pt/s
+        var moved: CGFloat = 0
+        for _ in 0..<steps {
+            let rects = dyn.map { NSRect(origin: $0.pos!, size: $0.thumb!.frame.size) }
+            var corr = [NSPoint](repeating: .zero, count: dyn.count)
+            for i in dyn.indices {
+                let r = rects[i], area = restArea(for: dyn[i].base)
+                var touching = false
+                var seen = Set<Int>()
+                func push(_ o: NSRect, _ key: Int) {
+                    guard let c = intrusion(r, o, area: area, prefer: dyn[i].esc[key]) else { return }
+                    dyn[i].esc[key] = c.dir; seen.insert(key)
+                    touching = true
+                    if c.pen > 0 {
+                        let m = min(c.pen * pairGain, cap)
+                        corr[i].x += c.dx * m; corr[i].y += c.dy * m
+                    }
+                }
+                for j in dyn.indices where j > i { push(rects[j], j) }           // newer ones keep their place, older give way
+                for (k, o) in fixed.enumerated() { push(o, 1000 + k) }
+                dyn[i].esc = dyn[i].esc.filter { seen.contains($0.key) }          // forget directions once clear of that obstacle
+                if r.minX < area.minX { corr[i].x += (area.minX - r.minX) * wallGain }
+                if r.maxX > area.maxX { corr[i].x -= (r.maxX - area.maxX) * wallGain }
+                if r.minY < area.minY { corr[i].y += (area.minY - r.minY) * wallGain }
+                if r.maxY > area.maxY { corr[i].y -= (r.maxY - area.maxY) * wallGain }
+                if !touching {                                                    // free: drift back toward the wish spot
+                    let goal = clamp(dyn[i].base, to: area)
+                    let dist = hypot(goal.minX - r.minX, goal.minY - r.minY)
+                    let want = min(1000 * h, max(dist * homeGain, min(dist, 80 * h)))      // eases in, never stalls short of the spot
+                    let d = dist > 0 ? NSPoint(x: (goal.minX - r.minX) / dist * want, y: (goal.minY - r.minY) / dist * want) : .zero
+                    corr[i].x += d.x; corr[i].y += d.y
+                }
+                let len = hypot(corr[i].x, corr[i].y)
+                if len > cap { corr[i].x *= cap / len; corr[i].y *= cap / len }
+            }
+            for i in dyn.indices {
+                let area = restArea(for: dyn[i].base), sz = dyn[i].thumb!.frame.size
+                var np = NSPoint(x: dyn[i].pos!.x + corr[i].x, y: dyn[i].pos!.y + corr[i].y)
+                np.x = min(max(np.x, area.minX), max(area.minX, area.maxX - sz.width))       // never leaves the screen margin
+                np.y = min(max(np.y, area.minY), max(area.minY, area.maxY - sz.height))
+                let cur = dyn[i].pos!, step = hypot(np.x - cur.x, np.y - cur.y)
+                if step > cap { np = NSPoint(x: cur.x + (np.x - cur.x) * cap / step, y: cur.y + (np.y - cur.y) * cap / step) }   // clamp stays smooth too
+                dyn[i].pos = np
+                moved += hypot(corr[i].x, corr[i].y)
+            }
+        }
+        for s in dyn { s.thumb!.setFrameOrigin(NSPoint(x: (s.pos!.x * 2).rounded() / 2, y: (s.pos!.y * 2).rounded() / 2)) }
+        if moved < 0.02 && draggedSession == nil && !all.contains(where: { $0.flying }) { thumbQuiet += 1 } else { thumbQuiet = 0 }
+        if thumbQuiet > 20 { stopThumbLink() }
+    }
+
+    // MARK: the Dock (an auto-hidden Dock slides over the corner when you touch the screen edge)
+    func dockEdge() -> String {
+        (CFPreferencesCopyAppValue("orientation" as CFString, "com.apple.dock" as CFString) as? String) ?? "bottom"
+    }
+    func dockAutoHides() -> Bool {
+        (CFPreferencesCopyAppValue("autohide" as CFString, "com.apple.dock" as CFString) as? Bool) ?? false
+    }
+    func updateDockState() {
+        guard !dragging, !animating, !parkedSessions.isEmpty else { return }
+        var showing = dockShowing
+        if !dockAutoHides() { showing = false }                      // a fixed Dock is already outside the usable area
+        else {
+            let m = NSEvent.mouseLocation
+            let f = screen(at: NSRect(x: m.x, y: m.y, width: 0, height: 0)).frame
+            let dist: CGFloat
+            switch dockEdge() {
+            case "left": dist = m.x - f.minX
+            case "right": dist = f.maxX - m.x
+            default: dist = m.y - f.minY
+            }
+            if !showing && dist <= 2 { showing = true }                // touching the edge brings the Dock up
+            else if showing && dist > dockExtent + 14 { showing = false }
+        }
+        if showing != dockShowing { dockShowing = showing; relayout() }
+    }
+    func startDockWatch() {
+        guard dockTimer == nil else { return }
+        let tm = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in self?.updateDockState() }
+        RunLoop.main.add(tm, forMode: .common)
+        dockTimer = tm
+    }
+    func stopDockWatchIfIdle() {
+        if parkedSessions.isEmpty { dockTimer?.invalidate(); dockTimer = nil; dockShowing = false }
+    }
+
+    func thumbDragBegan(_ s: Session) {
+        dragging = true
+        draggedSession = s
+        if let i = parkedSessions.firstIndex(where: { $0 === s }) { parkedSessions.append(parkedSessions.remove(at: i)) }   // newest = holds its place
+    }
+    func thumbDragMoved(_ s: Session, _ frame: NSRect) {
+        s.base = frame
+        relayout(dragged: s)                  // the others flee while you drag
+    }
+    func thumbDragEnded(_ s: Session) {
+        guard let t = s.thumb else { return }
+        dragging = false
+        draggedSession = nil
+        s.base = snapped(t.frame)
+        s.pos = nil
+        startThumbLink()                      // the dragged one now glides into the snapped spot, the others make room
+    }
+
+    /// Other parked thumbnails step aside while a screenshot is being edited (they would only float above it).
+    func hideParked(animated: Bool) {
+        for s in parkedSessions {
+            guard let t = s.thumb, t.isVisible else { continue }
+            if animated {
+                NSAnimationContext.runAnimationGroup({ ctx in ctx.duration = 0.18; t.animator().alphaValue = 0 },
+                                                     completionHandler: { if self.active != nil { t.orderOut(nil) } })
+            } else { t.alphaValue = 0; t.orderOut(nil) }
+        }
+    }
+    func showParked() {
+        for s in parkedSessions {
+            guard let t = s.thumb else { continue }
+            if !t.isVisible { t.alphaValue = 0; t.orderFrontRegardless() }
+            NSAnimationContext.runAnimationGroup { ctx in ctx.duration = 0.25; t.animator().alphaValue = 1 }
+        }
+    }
+
+    // MARK: park / unpark / finish
+    func makeThumb(for s: Session, from start: NSRect, image cg: CGImage) -> ThumbPanel {
+        let t = ThumbPanel(frame: start, image: cg, corner: 0)
+        t.thumb.onEdit = { [weak self, weak s] in if let s = s { self?.unpark(s) } }
+        t.thumb.onDiscard = { [weak self, weak s] in if let s = s { self?.finishParked(s, copy: false) } }
+        t.thumb.onCopy = { [weak self, weak s] in if let s = s { self?.finishParked(s, copy: true) } }
+        t.thumb.onDragBegan = { [weak self, weak s] in if let s = s { self?.thumbDragBegan(s) } }
+        t.thumb.onDragMoved = { [weak self, weak s] f in if let s = s { self?.thumbDragMoved(s, f) } }
+        t.thumb.onDragEnded = { [weak self, weak s] in if let s = s { self?.thumbDragEnded(s) } }
+        return t
+    }
+
+    func park() {
+        guard !animating, let s = active, s.canvas.drawingPhase, let start = screenRect(of: s.canvas) else { return }
+        let canvas = s.canvas, w = s.window
+        canvas.commitText()
+        guard let cg = canvas.flattened()?.cgImage else { return }
+        let sz = thumbSize(for: start.size)
+        s.base = spawnFrame(size: sz, on: w.screen ?? NSScreen.main!)       // new ones always start in the bottom right corner
+        let t = makeThumb(for: s, from: start, image: cg)
+        s.thumb = t
+        s.flying = true
+        parkedSessions.append(s)                                           // newest: it keeps the corner, the others make room
+        let target = s.base
+        s.target = target
+        startThumbLink()
+        animating = true
+        canvas.hideSelContent = true                  // the outline must not stay behind: the thumbnail carries its own
+        canvas.fadeChrome(to: 0, duration: 0.12)
+        unregisterOverlayKeys()                       // Esc / Return must go back to the other apps
+        canvas.stopToolbarLink()
+        t.orderFrontRegardless()                      // sits exactly on top of the picture, so nothing jumps
+        t.thumb.setCorner(12, duration: glideTime, timing: glide)
+        showParked()                                  // the others fade back in and glide aside while this one arrives
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = glideTime
+            ctx.timingFunction = glide
+            ctx.allowsImplicitAnimation = true
+            t.animator().setFrame(target, display: true)
+            w.animator().alphaValue = 0               // the frozen screen melts away, the real one shows through
+        }, completionHandler: { [weak self] in
+            guard let self = self else { return }
+            w.orderOut(nil)
+            t.invalidateShadow()
+            s.parked = true
+            s.flying = false
+            s.pos = nil
+            if self.active === s { self.active = nil }
+            self.busy = false
+            self.animating = false
+            self.startDockWatch()
+            self.startThumbLink()
+        })
+        NSApp.deactivate()                            // keyboard focus back to the app you were using
+    }
+
+    func unpark(_ s: Session) {
+        guard s.parked, !animating, active == nil, !busy, let t = s.thumb,
+              let target = screenRect(of: s.canvas) else { return }
+        let canvas = s.canvas, w = s.window
+        animating = true
         busy = true
+        active = s
+        s.flying = true
+        parkedSessions.removeAll { $0 === s }
+        hideParked(animated: true)
+        relayout()                                    // the others close the gap (unseen: they are fading out)
+        canvas.live = true                            // outside the frame: the real screen, not the old picture
+        canvas.chromeTimer?.invalidate(); canvas.chrome = 0                       // no outline / toolbar until it has landed
+        canvas.hideSelContent = true                  // the flying thumbnail is the picture until it lands
+        canvas.needsDisplay = true
+        w.alphaValue = 0
+        registerOverlayKeys()
+        NSApp.activate(ignoringOtherApps: true)
+        w.makeKeyAndOrderFront(nil)
+        w.makeFirstResponder(canvas)
+        t.orderFrontRegardless()
+        w.invalidateCursorRects(for: canvas)
+        t.thumb.setCorner(0, duration: glideTime, timing: glide)
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = glideTime
+            ctx.timingFunction = glide
+            ctx.allowsImplicitAnimation = true
+            t.animator().setFrame(target, display: true)
+            w.animator().alphaValue = 1
+        }, completionHandler: { [weak self] in
+            canvas.hideSelContent = false
+            canvas.needsDisplay = true
+            canvas.displayIfNeeded()
+            canvas.fadeChrome(to: 1, duration: 0.22)   // outline and toolbar fade in once it has landed
+            t.orderOut(nil)
+            s.thumb = nil
+            s.parked = false
+            s.flying = false
+            self?.animating = false
+            self?.stopDockWatchIfIdle()
+            canvas.mousePos = canvas.convert(w.mouseLocationOutsideOfEventStream, from: nil)
+        })
+    }
+
+    /// Done with a parked screenshot without editing it again (copy it, or throw it away). The others glide into the gap.
+    func finishParked(_ s: Session, copy: Bool) {
+        guard s.parked, let t = s.thumb else { return }
+        if copy { copyToClipboard(s.canvas) }
+        s.flying = true
+        parkedSessions.removeAll { $0 === s }
+        relayout()
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.22
+            t.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            t.orderOut(nil)
+            s.thumb = nil
+            s.parked = false
+            self?.stopDockWatchIfIdle()
+        })
+    }
+
+    func copyToClipboard(_ canvas: Canvas) {
+        guard let rep = canvas.flattened(), let png = rep.representation(using: .png, properties: [:]) else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setData(png, forType: .png)
+        captureSound?.stop(); captureSound?.play()
+    }
+
+    @objc func capture() {
+        guard !busy, !animating else { return }
+        busy = true
+        hideParked(animated: false)                   // parked thumbnails must not end up inside the new screenshot
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main!
         let f = screen.frame
@@ -959,7 +1547,7 @@ final class App: NSObject, NSApplicationDelegate {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
         p.arguments = ["-x", "-R", "\(Int(f.minX)),\(Int(cgY)),\(Int(f.width)),\(Int(f.height))", tmp]
-        do { try p.run(); p.waitUntilExit() } catch { busy = false; return }
+        do { try p.run(); p.waitUntilExit() } catch { busy = false; showParked(); return }
         show(tmp, screen: screen)
     }
 
@@ -967,31 +1555,30 @@ final class App: NSObject, NSApplicationDelegate {
         defer { try? FileManager.default.removeItem(atPath: path) }
         guard let data = FileManager.default.contents(atPath: path),
               let rep = NSBitmapImageRep(data: data),
-              let img = NSImage(data: data) else { busy = false; return }
+              let img = NSImage(data: data) else { busy = false; showParked(); return }
         let f = screen.frame
         let canvas = Canvas(image: img, pixelsWide: rep.pixelsWide, size: f.size)
         let w = Panel(contentRect: f, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         w.level = .screenSaver
         w.hasShadow = false
-        w.isOpaque = true
-        w.backgroundColor = .black
+        w.isOpaque = false                  // the picture is drawn opaque; see-through only after a park
+        w.backgroundColor = .clear
         w.acceptsMouseMovedEvents = true
         w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         w.contentView = canvas
         w.isReleasedWhenClosed = false
-        canvas.onDone = { [weak self] ok in
-            self?.unregisterOverlayKeys()
-            if ok, let rep = canvas.flattened(), let png = rep.representation(using: .png, properties: [:]) {
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                pb.setData(png, forType: .png)
-                captureSound?.stop(); captureSound?.play()
-            }
-            self?.window?.orderOut(nil)
-            self?.window = nil
-            self?.busy = false
+        let s = Session(canvas: canvas, window: w)
+        canvas.onDone = { [weak self, weak s] ok in
+            guard let self = self else { return }
+            self.unregisterOverlayKeys()
+            if ok { self.copyToClipboard(canvas) }
+            w.orderOut(nil)
+            if self.active === s { self.active = nil }
+            self.busy = false
+            self.showParked()
         }
-        window = w
+        canvas.onPark = { [weak self] in self?.park() }
+        active = s
         registerOverlayKeys()
         NSApp.activate(ignoringOtherApps: true)
         w.setFrame(f, display: true)
@@ -1002,6 +1589,135 @@ final class App: NSObject, NSApplicationDelegate {
     }
 }
 
+
+// MARK: - Finder cut and paste (Windows-style Cmd+X)
+// Finder can move files (Cmd+C, then Cmd+Option+V) but has no Cmd+X for them. An event tap turns Cmd+X into
+// Cmd+C, remembers what that put on the clipboard, and turns the next Cmd+V into Cmd+Option+V ("Move Item Here").
+// Needs the Accessibility permission. Text fields (renaming, search) keep the normal shortcuts.
+final class FinderCut {
+    var pasteboard = NSPasteboard.general
+    /// True when the keys go to files in Finder, not to a text field or to another app.
+    var filesFocused: () -> Bool = FinderCut.finderFilesFocused
+    /// Types a shortcut for the user. A new keystroke, because Finder ignores one that was rewritten in place.
+    var send: (Int, CGEventFlags) -> Void = FinderCut.type
+    private static let ownEvent: Int64 = 0x514D4B31
+    private(set) var cutCount: Int?      // clipboard change count that holds the cut files
+    private var pendingFrom: Int?        // change count before Finder answered our Cmd+C
+    private var swallowRepeat = false    // a held Cmd+V must not paste a second time
+    private var tap: CFMachPort?
+    private var source: CFRunLoopSource?
+
+    var running: Bool { tap != nil }
+
+    func start() {
+        guard tap == nil, AXIsProcessTrusted() else { return }
+        let callback: CGEventTapCallBack = { _, type, event, ref in
+            let me = Unmanaged<FinderCut>.fromOpaque(ref!).takeUnretainedValue()
+            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                // never keep a tap alive without permission
+                if AXIsProcessTrusted(), let t = me.tap { CGEvent.tapEnable(tap: t, enable: true) } else { me.stop() }
+                return Unmanaged.passUnretained(event)
+            }
+            return me.handle(event).map { Unmanaged.passUnretained($0) }
+        }
+        guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                        eventsOfInterest: CGEventMask(1 << CGEventType.keyDown.rawValue),
+                                        callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return }
+        tap = t
+        source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: t, enable: true)
+    }
+
+    func stop() {
+        if let t = tap { CGEvent.tapEnable(tap: t, enable: false); CFMachPortInvalidate(t) }
+        if let s = source { CFRunLoopRemoveSource(CFRunLoopGetMain(), s, .commonModes) }
+        tap = nil; source = nil; cutCount = nil; pendingFrom = nil
+    }
+
+    static func type(_ code: Int, _ flags: CGEventFlags) {
+        let source = CGEventSource(stateID: .privateState)
+        for down in [true, false] {
+            guard let e = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: down) else { continue }
+            e.flags = flags
+            e.setIntegerValueField(.eventSourceUserData, value: ownEvent)
+            e.post(tap: .cgSessionEventTap)
+        }
+    }
+
+    /// Returns the event to deliver, or nil to drop it (when another keystroke is sent in its place).
+    func handle(_ e: CGEvent) -> CGEvent? {
+        if e.getIntegerValueField(.eventSourceUserData) == FinderCut.ownEvent { return e }
+        let mods = e.flags.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl])
+        guard mods == .maskCommand,
+              let key = NSEvent(cgEvent: e)?.charactersIgnoringModifiers?.lowercased(),
+              key == "x" || key == "c" || key == "v" else { return e }
+        let isRepeat = e.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        if key == "v" && isRepeat && swallowRepeat { return nil }
+        swallowRepeat = false
+        guard filesFocused() else { return e }
+        switch key {
+        case "x":
+            if isRepeat { return nil }
+            cutCount = nil
+            pendingFrom = pasteboard.changeCount
+            awaitCopy(tries: 60)
+            send(kVK_ANSI_C, .maskCommand)
+            return nil
+        case "c":                        // a plain copy cancels the cut
+            cutCount = nil; pendingFrom = nil
+        default:
+            confirmCopy()
+            guard let cut = cutCount, cut == pasteboard.changeCount else { return e }
+            cutCount = nil; swallowRepeat = true
+            send(kVK_ANSI_V, [.maskCommand, .maskAlternate])
+            clearAfterMove(cut)
+            return nil
+        }
+        return e
+    }
+
+    /// Finder fills the clipboard a moment after the keystroke. Nothing selected means nothing arrives.
+    private func awaitCopy(tries: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self = self, self.pendingFrom != nil else { return }
+            self.confirmCopy()
+            if self.pendingFrom == nil { return }
+            if tries > 1 { self.awaitCopy(tries: tries - 1) } else { self.pendingFrom = nil }
+        }
+    }
+
+    private func confirmCopy() {
+        guard let before = pendingFrom, pasteboard.changeCount != before,
+              pasteboard.availableType(from: [.fileURL]) != nil else { return }
+        cutCount = pasteboard.changeCount
+        pendingFrom = nil
+    }
+
+    /// Like Windows: cut files paste once. (Finder has read the clipboard long before this runs.)
+    private func clearAfterMove(_ count: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let pb = self?.pasteboard, pb.changeCount == count else { return }
+            pb.clearContents()
+        }
+    }
+
+    static func finderFilesFocused() -> Bool {
+        guard NSApp.keyWindow == nil,        // QuickMarkup's own overlay is not typing into Finder
+              let front = NSWorkspace.shared.frontmostApplication,
+              front.bundleIdentifier == "com.apple.finder" else { return false }
+        let finder = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetMessagingTimeout(finder, 0.2)
+        var focused: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(finder, kAXFocusedUIElementAttribute as CFString, &focused)
+        if err == .noValue { return true }
+        guard err == .success, let el = focused else { return false }   // unsure: leave the keys alone
+        var role: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el as! AXUIElement, kAXRoleAttribute as CFString, &role) == .success,
+              let r = role as? String else { return false }
+        return ![kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(r)
+    }
+}
 
 // MARK: - README screenshots (renders the real UI onto a fake desktop; needs no permissions)
 func renderDemo(_ dir: String) {

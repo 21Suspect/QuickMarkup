@@ -43,10 +43,19 @@ Two-finger double-tap fits it to the screen. The copied image is always the area
 | Pinch / two-finger scroll | Zoom / move the selected area |
 | Two-finger double-tap | Fit to screen, and back |
 | `⌘Z` | Undo last mark |
+| `Tab` | Park the screenshot: it glides into the bottom right corner (always on top) so you can keep using your Mac. Click it to continue editing. Park as many as you like: each new one appears in the bottom right corner and the others glide aside, always keeping a 20 pt gap to each other and to the screen edge. Drag them anywhere (they snap to corners and step aside when the Dock comes up). Hover for ✕ (discard), right-click for copy |
 | `Return` / `Esc` | Copy to clipboard / cancel |
 
 Every tool, color and size is also clickable in the toolbar next to the selection.
 Each capture starts with the red pen at 10 px.
+
+## Cut and paste files in Finder
+
+Select files in Finder, press **⌘X**, open another folder and press **⌘V**: the files are moved, not copied, like on Windows. A cut pastes once; **⌘C** cancels it. Text fields such as renaming and search behave as usual.
+
+This needs one permission: *System Settings → Privacy & Security → Accessibility → QuickMarkup*. Turn the feature off with **Cut Files with ⌘X in Finder** in the menu-bar menu.
+
+Cut files are not dimmed, and it does not work in the Open and Save dialogs of other apps.
 
 ## Download
 
@@ -103,10 +112,10 @@ The modifiers are always ⌘⇧. To use another key, change the key code in `Qui
 
 ## Limits
 
-- No text tool, blur or numbered steps. It does quick red-circle-and-arrow markup.
+- No blur or numbered steps. It does quick markup, not full image editing.
 - Captures the display the mouse is on when you press the hotkey.
 - The app is ad-hoc signed, not notarized. That's why you build it yourself, which takes a few seconds.
-- Not an App Store app. It only needs Screen Recording permission, and your screen content never leaves your Mac.
+- Not an App Store app. It needs Screen Recording permission (and Accessibility for ⌘X in Finder), and your screen content never leaves your Mac.
 
 ## Troubleshooting
 
